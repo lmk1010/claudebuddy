@@ -22,3 +22,6 @@ release-archive/
 
 # 本机工具产生的目录（不是源码）
 .neox/
+
+# 社区帖子草稿（不属于代码，只留本地）
+post-linuxdo.md
