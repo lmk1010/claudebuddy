@@ -227,4 +227,4 @@ async function run(route) {
   };
 }
 
-module.exports = { run, TARGETS };
+module.exports = { run };

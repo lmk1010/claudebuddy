@@ -30,6 +30,15 @@ export interface SpawnOpts {
   permission?: string;
   /** 第一句话，作为 claude 的启动参数（主进程负责转义） */
   prompt?: string;
+  /**
+   * 固定会话 id（UUID）。
+   *
+   * 传了就用 `claude --session-id <uuid>` 起，于是这个窗口能确切知道自己是哪个
+   * jsonl —— 上下文读数不再靠「目录里最新那一个」去猜。
+   */
+  sessionId?: string;
+  /** 恢复一个已有的会话（`claude --resume <id>`），不是在同一目录新开一个 */
+  resumeSessionId?: string;
 }
 
 export interface AccountStatus {
@@ -637,6 +646,10 @@ export interface ActivityRow {
   sessionSeconds: number;
   lastHour: number;
   idleSeconds: number;
+  /** 相邻请求间隔的真中位数（秒）；少于两次请求为 null */
+  medianGap: number | null;
+  /** 最后一次有终端输出 / 请求的毫秒时间戳（侧栏排序用） */
+  lastActivityAt: number;
   buckets: number[];
 }
 
@@ -645,6 +658,49 @@ export interface SessionUsage {
   output: number;
   at: string | null;
   model: string | null;
+}
+
+/* ── 用量统计 ── */
+
+/** 一天的用量。token 是四项之和：未缓存输入 + 输出 + 读缓存 + 写缓存 */
+export interface UsageDay {
+  day: string;
+  tokens: number;
+  usd: number;
+  messages: number;
+  requests: number;
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite: number;
+  sessions: number;
+  /** 思考阶段的速度（输出 token / 思考耗时）；没有样本时为 null，不编数字 */
+  tps: number | null;
+}
+
+export interface UsageTotals {
+  tokens: number;
+  usd: number;
+  messages: number;
+  requests: number;
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite: number;
+}
+
+export interface UsageStatsResult {
+  ok: boolean;
+  reason?: string;
+  days?: UsageDay[];
+  totals?: UsageTotals;
+  /** 缓存命中率（%）：读缓存 /（读 + 写 + 未缓存输入） */
+  cacheHitRate?: number | null;
+  models?: { model: string; tokens: number; usd: number; messages: number }[];
+  /** 统计窗口内有记录的独立会话数 */
+  sessions?: number;
+  span?: number;
+  generatedAt?: number;
 }
 
 export interface ClaudeBuddyBridge {
@@ -657,7 +713,8 @@ export interface ClaudeBuddyBridge {
   resizeTerm(id: string, cols: number, rows: number): void;
   killTerm(id: string): void;
   /** 接回一个还在跑的终端：返回它是否活着，以及切走期间缓冲的输出 */
-  attachTerm(id: string): Promise<{ alive: boolean; buffer: string }>;
+  /** cols/rows 一并传：重建视图时先让 PTY 按当前宽度重排，再拿回放缓冲 */
+  attachTerm(id: string, cols?: number, rows?: number): Promise<{ alive: boolean; buffer: string }>;
   /** 现在活着的终端 id —— 侧栏圆点用它判“在跑 / 不在线” */
   liveTerms(): Promise<string[]>;
 
@@ -702,8 +759,22 @@ export interface ClaudeBuddyBridge {
   tunProbe(): Promise<TunProbe>;
   /** 端口在不在监听 —— 新建出口前必须问，否则会建出连不上的出口 */
   portOpen(p: { host: string; port: number }): Promise<{ open: boolean }>;
-  /** 出口核验：两个独立服务交叉验证，不一致就是不一致 */
-  exitVerify(key: string): Promise<ExitVerify>;
+  /**
+   * 出口核验：两个独立服务交叉验证，不一致就是不一致。
+   *
+   * `proxy` 是这条出口自己的地址（`http://host:port` / `socks5://host:port`）。
+   * 必须传 —— 不传的话核验的 curl 走的是本机网络，查回来的是本机出口的
+   * 归属，跟这个出口没关系。直连时传 null。
+   */
+  exitVerify(key: string, proxy?: string | null): Promise<ExitVerify>;
+  /**
+   * 测「直连」这条路此刻的出口 IP。
+   *
+   * 直连没有 host/port，所以不能复用 proxyTest。而且它必须能随时重测：
+   * 本机 TUN 一开一关、换 WiFi、切热点，出口就变了 —— 只靠存档里
+   * 那个缓存值，界面会一直显示几天前的 IP。
+   */
+  exitTestDirect(): Promise<{ ok: boolean; ip: string | null; reason: string | null }>;
   /** 追加一条风险操作记录（用户明确选择“仍然进入”之类） */
   auditAppend(entry: RiskLogEntry): Promise<{ ok: boolean; reason?: string }>;
   /** 读最近的风险记录，新的在前 */
@@ -786,7 +857,44 @@ export interface ClaudeBuddyBridge {
   netTest(id: string | null, rounds?: number): Promise<NetTest>;
   gitInfo(cwd: string): Promise<GitInfo>;
   recentProjects(id?: string): Promise<RecentProject[]>;
-  sessionUsage(opts: { configDir: string; cwd: string }): Promise<SessionUsage | null>;
+  /**
+   * 上下文用量。
+   *
+   * 传了 sessionId 就只读那一个会话文件；没传才是「这个目录最近的一份」
+   * （老窗口没有 id，只能这样退让）。
+   */
+  sessionUsage(opts: { configDir: string; cwd: string; sessionId?: string }): Promise<SessionUsage | null>;
+
+  /**
+   * 按环境统计用量（本地 jsonl，不联网）。
+   *
+   * 只传 accountId —— 目录由主进程解析，渲染层拿不到路径。
+   */
+  usageStats(opts: { accountId: string; days?: number }): Promise<UsageStatsResult>;
+  /** 删会话记录之后调一次，避免统计读到已经删掉的文件 */
+  usageDropCache(): Promise<{ ok: boolean }>;
+
+  /**
+   * 批量读会话当前上下文占用（侧栏用）。
+   *
+   * 只读文件尾部 256KB，几毫秒级 —— 可以每几秒调一次。
+   * 读不到就是 null，不要用 0 顶上（0 会被画成“空的”，那是假信息）。
+   */
+  usageContexts(opts: {
+    items: { windowId: string; sessionId: string; accountId: string }[];
+  }): Promise<Record<string, { input: number; model: string | null } | null>>;
+
+  /**
+   * 把一块界面区域导成 PNG。
+   *
+   * rect 是渲染层量出来的 CSS 像素矩形，主进程负责按缩放比换算。
+   */
+  exportRegion(opts: {
+    rect: { x: number; y: number; width: number; height: number };
+    name?: string;
+  }): Promise<{ ok: boolean; path?: string; reason?: string }>;
+  /** 在访达里亮出文件 */
+  revealFile(path: string): Promise<{ ok: boolean }>;
 
   onSystemTheme(cb: (dark: boolean) => void): () => void;
 }

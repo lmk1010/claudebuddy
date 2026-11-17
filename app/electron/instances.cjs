@@ -20,10 +20,21 @@ const os = require("node:os");
 const path = require("node:path");
 const crypto = require("node:crypto");
 const http = require("node:http");
-const { spawn, execFile } = require("node:child_process");
+const { spawn, execFile, execFileSync } = require("node:child_process");
 
 const kernel = require("./kernel.cjs");
 const subs = require("./subscription.cjs");
+
+/**
+ * TUN 检测（只读）。故意用一个方向的依赖：tun.cjs 不认识 instances，
+ * 所以不会绕成循环。
+ */
+let tunModule = null;
+try {
+  tunModule = require("./tun.cjs");
+} catch {
+  /* 拿不到就不绑网卡，退化成旧行为，不影响启动 */
+}
 
 /** 端口从 7950 起 —— 避开 7890/7891 这些各代理软件的默认值 */
 const PORT_BASE = 7950;
@@ -163,6 +174,86 @@ async function pickPort(avoid = new Set(), from = PORT_BASE, span = 200) {
 }
 
 /**
+ * 网卡现在真的能用吗。
+ *
+ * 这一步必须在绑定前做。`scutil --nwi` 在某些状态下会把一块已经没上网的
+ * 网卡列出来（拔掉网线、刚断开 Wi-Fi、刚切到有线而 en0 还挂着配置），
+ * 那时候把 `interface-name: en0` 写进配置，mihomo 起来就绑不上，
+ * 实例直接启动失败 —— 用户看到的是「出口起不来」，很难自己在原因上联想到
+ * 网卡切换。
+ *
+ * 判断标准就一条：这块网卡上有没有一个非回环的 IPv4 地址。
+ * 让它退化成「不绑」比让它「起不来」好得多：不绑只是慢一点，
+ * 功能还在。
+ */
+function ifaceHasAddress(name) {
+  try {
+    const list = os.networkInterfaces()[name];
+    return Boolean(list?.some((a) => !a.internal && a.family === "IPv4" && a.address));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 找出这台机器当前用哪块物理网卡上网。
+ *
+ * 为什么需要它：本机开着 TUN（Clash / mihomo / Surge 的增强模式）时，
+ * 连我们自己的 mihomo 往节点服务器拨的那一跳也会被 utun 抓走 ——
+ * 于是 环境 → 我们的实例 → TUN → 用户的代理 → 节点，成了两跳。
+ * 实测：同一台落地机，直连 0.14s，双层 2.27s，日志里全是
+ * `connect error: context deadline exceeded`。出口 IP 还是对的，
+ * 所以从界面上完全看不出来，只是慢、白耗流量。
+ *
+ * 解法是给实例配置 `interface-name`，让它出站直接绑物理网卡，
+ * 不进 utun。
+ *
+ * 探测走 `scutil --nwi`，不是 `route get default` —— TUN 开着时
+ * 后者会返回 utun4，那正是我们要避开的东西。
+ *
+ * 认不出就返回 null：宁可不绑（保持旧行为），也不要绑一个错的网卡名
+ * 把实例直接弄挂。
+ */
+function detectPhysicalIface() {
+  try {
+    const out = execFileSync("scutil", ["--nwi"], { encoding: "utf8", timeout: 3000 });
+    /** 结尾那行最可靠：`Network interfaces: en0`（多块网卡时逗号分隔） */
+    const tail = out.match(/Network interfaces:\s*([^\n]+)/);
+    if (tail) {
+      for (const name of tail[1].split(",")) {
+        const n = name.trim();
+        // utun / lo / bridge / awdl / llw 都不是出网网卡
+        if (/^(en|pdp_ip|wwan|eth)\d+$/.test(n) && ifaceHasAddress(n)) return n;
+      }
+    }
+    /** 退一步：IPv4 段里第一个带 DNS 的接口 */
+    const seg = out.split(/IPv4 network interface information/)[1] ?? "";
+    const first = seg.match(/^\s{2,}([a-z]+\d+)\s*:/m);
+    if (first && /^(en|pdp_ip|wwan|eth)\d+$/.test(first[1]) && ifaceHasAddress(first[1])) return first[1];
+  } catch {
+    /* scutil 不在、被限权、输出格式变了 —— 都退化成"不绑" */
+  }
+  return null;
+}
+
+/**
+ * 决定这个实例要不要绑物理网卡。
+ *
+ * 只在**确认是 TUN 代理**时才绑。`partial` 是"有 utun 但流量没走它"
+ * （只是连了 VPN），那种情况下代理变量照常生效，绑网卡反而会把 VPN
+ * 绕开、把流量漏到本地 ISP —— 那是比慢严重得多的问题。
+ */
+function outboundIface() {
+  try {
+    const t = tunModule?.probe?.();
+    if (!t?.active) return null;
+    return detectPhysicalIface();
+  } catch {
+    return null;
+  }
+}
+
+/**
  * 生成一个实例的配置。
  *
  * 故意写得极简：只有这条线路上的节点、一条 MATCH 规则、不加载任何规则集。
@@ -171,8 +262,10 @@ async function pickPort(avoid = new Set(), from = PORT_BASE, span = 200) {
  *
  * nodeBlocks 是**一组**：链式节点要靠 dialer-proxy 指的跳板出去，
  * 只写目标节点的话 mihomo 找不到那个名字，直接判配置无效。
+ *
+ * `iface` 非空时把出站绑到物理网卡上 —— 绕开本机 TUN，消掉双跳。
  */
-function buildConfig(port, nodeBlocks, nodeName, ctlPort, secret) {
+function buildConfig(port, nodeBlocks, nodeName, ctlPort, secret, iface = null) {
   return [
     `mixed-port: ${port}`,
     "allow-lan: false",
@@ -180,6 +273,11 @@ function buildConfig(port, nodeBlocks, nodeName, ctlPort, secret) {
     "mode: rule",
     "log-level: warning",
     "ipv6: false",
+    /**
+     * 出站绑定：只影响我们往外拨节点的那一跳，不改变 mixed-port 的监听。
+     * TUN 开着时它能让流量绕开 utun，直接走物理网卡出去。
+     */
+    ...(iface ? [`interface-name: ${iface}`] : []),
     /**
      * 只绑回环 + 随机 secret。
      *
@@ -253,7 +351,15 @@ async function start({ exitId, subId, node, onLog } = {}) {
   const ctlPort = await pickPort(new Set([...taken, port]), CTL_BASE);
   const secret = crypto.randomBytes(16).toString("hex");
   const cfgFile = path.join(dir, "config.yaml");
-  await fsp.writeFile(cfgFile, buildConfig(port, blocks, node, ctlPort, secret), { mode: 0o600 });
+  /**
+   * 本机开着 TUN 时绑物理网卡。
+   *
+   * 不绑的话我们自己的 mihomo 往节点拨的那一跳会被 utun 抓走，
+   * 变成 环境 → 实例 → TUN → 用户的代理 → 节点 的双层转发：
+   * 出口 IP 还对，但延迟翻十几倍、日志里全是连不上。
+   */
+  const iface = outboundIface();
+  await fsp.writeFile(cfgFile, buildConfig(port, blocks, node, ctlPort, secret, iface), { mode: 0o600 });
 
   const v = await validate(bin.path, dir, cfgFile);
   if (!v.ok) throw new Error(`节点配置无法启动：${v.reason}`);
@@ -281,7 +387,7 @@ async function start({ exitId, subId, node, onLog } = {}) {
     throw new Error(`实例没能开始监听端口 ${port}，看 ${logFile} 里的原因`);
   }
 
-  running.set(exitId, { proc, port, node, subId, dir, pid: proc.pid, ctlPort, secret });
+  running.set(exitId, { proc, port, node, subId, dir, pid: proc.pid, ctlPort, secret, iface });
   /**
    * 起来了才写锁。
    * 中途失败（配置校验不过、没监听上）不写 —— 否则会留下一个
@@ -293,9 +399,10 @@ async function start({ exitId, subId, node, onLog } = {}) {
     port,
     ctlPort,
     exitId,
+    iface,
     startedAt: Date.now(),
   });
-  return { ok: true, exitId, port, pid: proc.pid, host: "127.0.0.1", node };
+  return { ok: true, exitId, port, pid: proc.pid, host: "127.0.0.1", node, iface };
 }
 
 /** 停一个实例。已经停了也算成功 */
@@ -478,6 +585,7 @@ module.exports = {
   isListening,
   pickPort,
   buildConfig,
+  detectPhysicalIface,
   start,
   stop,
   stopAll,

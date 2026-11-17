@@ -199,23 +199,55 @@ async function discoverProxies(current) {
 }
 
 /** 直连（不走代理）的出口 IP —— 用来跟代理出口对比 */
-function testDirect() {
+/**
+ * 测「直连」这条路的出口 IP。
+ *
+ * `--noproxy '*'` 不能省。主进程是从启动器继承环境启动的，如果那个环境里
+ * 恰好有 HTTPS_PROXY（从终端 `open`、或者某些启动器会带），不明确禁掉
+ * 就会把「直连」测成「代理」—— 两个不同的出口显示同一个 IP，用户以为
+ * 自己没走代理，其实走了。
+ *
+ * 返回值从 `string | null` 改成对象：界面现在要显示「为什么测不出来」
+ * （没网 / 被拦 / 格式不对），只给 null 就只能写个「失败」。
+ */
+function testDirect(timeoutMs = 8000) {
   return new Promise((resolve) => {
     execFile(
       "curl",
-      ["-sS", "--max-time", "8", "https://api.ipify.org?format=json"],
-      { timeout: 10000 },
+      [
+        "-sS",
+        "--noproxy",
+        "*",
+        "--max-time",
+        String(Math.ceil(timeoutMs / 1000)),
+        "https://api.ipify.org?format=json",
+      ],
+      { timeout: timeoutMs + 2000 },
       (err, stdout) => {
-        if (err) return resolve(null);
+        if (err) {
+          return resolve({
+            ok: false,
+            ip: null,
+            reason: L(
+              "这台电脑现在连不上外网 —— 检查 WiFi / 网线，或者本机代理是不是被关掉了",
+              "This Mac cannot reach the internet — check Wi-Fi / Ethernet, or whether the local proxy is off",
+            ),
+          });
+        }
         try {
           const j = JSON.parse(String(stdout));
-          resolve(j.ip ?? null);
+          if (j.ip) return resolve({ ok: true, ip: j.ip, reason: null });
         } catch {
-          resolve(null);
+          /* 走到下面 */
         }
+        resolve({
+          ok: false,
+          ip: null,
+          reason: L("返回格式不对", "Unexpected response format"),
+        });
       },
     );
   });
 }
 
-module.exports = { discoverProxies, testProxy, testDirect, readSystemProxy, isListening };
+module.exports = { discoverProxies, testProxy, testDirect, isListening };

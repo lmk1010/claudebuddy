@@ -5,6 +5,7 @@ import { WebLinksAddon } from "@xterm/addon-web-links";
 import type { ShellWindow } from "../lib/model";
 import { resolveTermTheme } from "../lib/termThemes";
 import { takePendingPrompt } from "../lib/pendingPrompt";
+import { LineBuffer, scanInput, type GuardHit } from "../lib/guard";
 import { tr } from "../lib/i18n";
 
 /**
@@ -37,6 +38,13 @@ interface Props {
   themeId?: string;
   lineHeight?: number;
   padding?: string;
+  /**
+   * 用户真的回车提交了一行时回调（含行内容）。
+   *
+   * 只在这里扫一遍、报给上层；**不改写、不拦截**这道按键流。
+   * 拦截需要改写 PTY 输入，任何误判都会变成用户直接打不了字。
+   */
+  onInputSubmit?: (line: string, hits: GuardHit[], secrets: string[]) => void;
 }
 
 export default function TerminalView({
@@ -51,6 +59,7 @@ export default function TerminalView({
   themeId = "auto",
   lineHeight = 1.2,
   padding,
+  onInputSubmit,
 }: Props) {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const termRef = useRef<Terminal | null>(null);
@@ -101,7 +110,20 @@ export default function TerminalView({
     // 首帧之后才 fit，否则容器尺寸还没定下来
     requestAnimationFrame(safeFit);
 
-    const sub = term.onData((data) => window.claudeBuddy.writeTerm(win.id, data));
+    /**
+     * 按键流：原样交给 PTY，同时旁听一份用来拼「用户刚打的那一行」。
+     *
+     * 旁听很重要 —— 扫描结果只拿去提示，不参与写入。
+     * writeTerm 里不能有任何条件分支，否则用户会遇到「我明明敲了字却没反应」。
+     */
+    const lines = new LineBuffer();
+    const sub = term.onData((data) => {
+      window.claudeBuddy.writeTerm(win.id, data);
+      const line = lines.feed(data);
+      if (!line) return;
+      const r = scanInput(line);
+      if (r.hits.length || r.secrets.length) onInputSubmit?.(line, r.hits, r.secrets);
+    });
 
     const offData = (() => {
       /**
@@ -149,13 +171,19 @@ export default function TerminalView({
        * 终端进程的生命周期绑在标签页上，不绑在这个组件上 —— 用户切到环境/
        * 网络/首页时本组件会卸载，但进程不该跟着死。活着就把它切走期间缓冲的
        * 输出补回来，不重开；只有真的没了才 spawn。
+       *
+       * 尺寸一起带过去：attach 里会先 resize 再回缓冲，保证回放和画布同一个坐标系。
        */
       let reused = false;
       try {
-        const a = await window.claudeBuddy.attachTerm(win.id);
+        const a = await window.claudeBuddy.attachTerm(win.id, term.cols, term.rows);
         if (disposed) return;
         if (a?.alive) {
-          if (a.buffer) term.write(a.buffer);
+          if (a.buffer) {
+            // 回放要**写完**再放行实时数据。xterm 的 write 是排队异步消费的，
+            // 不等它写完就 append，新数据会挤到旧画面中间。
+            await new Promise<void>((r) => term.write(a.buffer, r));
+          }
           reused = true;
         }
       } catch {
@@ -174,6 +202,12 @@ export default function TerminalView({
             rawCommand: win.runsClaude ? undefined : win.rawCommand,
             permission: win.permission,
             prompt: win.runsClaude ? takePendingPrompt(win.id) : undefined,
+            sessionId: win.runsClaude ? win.sessionId : undefined,
+            /**
+             * 恢复回来的窗口：这个 id 上次已经真实用过，jsonl 就在那儿，要接着它。
+             * 刚新建的窗口 id 是全新的，只能当新会话（走 --session-id）。
+             */
+            resumeSessionId: win.runsClaude ? win.resumeSessionId ?? (win.restored ? win.sessionId : undefined) : undefined,
           });
 
       // 决策做完了，放行实时数据（等待期间攒下的先补上）

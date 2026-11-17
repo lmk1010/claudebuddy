@@ -364,7 +364,7 @@ export default function NetTestPage({ accounts }: { accounts: Account[] }) {
       <div className="nt-sec nt-sec-big">
         <span>{tr("访问判定 · 403 卡在哪一层", "Access verdict · which layer returns 403")}</span>
       </div>
-      <Diagnose part="net" embedded />
+      <Diagnose embedded />
     </div>
   );
 }

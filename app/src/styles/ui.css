@@ -726,10 +726,42 @@
   min-height: 52px;
   padding: 10px 16px;
   text-align: left;
+  cursor: pointer;
   transition: background var(--dur-snap) var(--ease-out);
 }
 .ex-item:hover {
   background: var(--hv);
+}
+
+/* 直连那行右侧：IP + 「实测」按钮。
+   以前这一行只有一个 IP，而且是缓存值 —— 没有任何入口能重测它。 */
+.ex-tail {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.ex-measure {
+  flex: none;
+  font: inherit;
+  font-size: 11px;
+  line-height: 1;
+  padding: 4px 9px;
+  border-radius: 999px;
+  border: var(--hair) solid var(--ln2);
+  background: transparent;
+  color: var(--t2);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background var(--dur-snap) var(--ease-out), color var(--dur-snap) var(--ease-out);
+}
+.ex-measure:hover:not(:disabled) {
+  background: var(--hv);
+  color: var(--t1);
+}
+.ex-measure:disabled {
+  opacity: 0.55;
+  cursor: default;
 }
 .ex-item.on {
   background: var(--sel);
@@ -4318,6 +4350,128 @@
 .sh-net:hover {
   background: var(--hv);
   color: var(--t1);
+}
+
+/**
+ * 会话中出口断开警示条。
+ *
+ * 贴在顶栏和终端之间、跟终端同宽 —— 它是这一屏最要紧的一句话，
+ * 不能被 toast 一闪而过地带走。用 danger 底色实心，跟周围的纸色拉开。
+ */
+.drift {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 14px;
+  background: color-mix(in srgb, var(--danger) 12%, var(--paper));
+  border-top: var(--hair) solid color-mix(in srgb, var(--danger) 34%, transparent);
+  border-bottom: var(--hair) solid color-mix(in srgb, var(--danger) 34%, transparent);
+  color: var(--t1);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+.drift > svg {
+  flex: none;
+  margin-top: 2px;
+  color: var(--danger);
+}
+.drift-t {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.drift-t b {
+  font-weight: 600;
+}
+.drift-t span {
+  color: var(--t2);
+}
+.drift .btn {
+  flex: none;
+}
+
+/**
+ * 输入预检提示条。
+ *
+ * 和 .drift 同一个位置、同一套结构，但整体弱一档：
+ *   · 出口断开是「已经出事」—— danger 实心，必须处理
+ *   · 这一条是「你可能要注意」—— amber 淡底，划掉就没了
+ *
+ * 用 amber 而不是 danger 是刻意的：这类提示大多来自正常开发
+ * （写个 mock 绕过测试、分析一段注入样本），天天报红会让人直接关掉这个功能。
+ */
+.guard {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 14px;
+  background: color-mix(in srgb, var(--amber) 10%, var(--paper));
+  border-top: var(--hair) solid color-mix(in srgb, var(--amber) 32%, transparent);
+  border-bottom: var(--hair) solid color-mix(in srgb, var(--amber) 32%, transparent);
+  color: var(--t1);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+.guard > svg {
+  flex: none;
+  margin-top: 2px;
+  color: var(--amber);
+}
+.guard-t {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.guard-t b {
+  font-weight: 600;
+}
+/* 密钥那一条比意图类更具体：它是事实，不是判断 */
+.guard-sec {
+  color: color-mix(in srgb, var(--amber) 70%, var(--t1));
+}
+.guard-row {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.guard-row span {
+  color: var(--t2);
+}
+.guard-n {
+  font-size: 11.5px;
+  color: var(--t4);
+}
+.guard .btn {
+  flex: none;
+}
+
+/**
+ * 顶栏里的「已关闭全部确认」。
+ *
+ * 用 danger 实心小胶囊 —— 它不是提示，是一个持续存在的警告状态，
+ * 跟旁边灰调的 branch / 运行时间拉开层次，扫一眼就能发现。
+ */
+.sh-bypass {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 20px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: var(--hair) solid color-mix(in srgb, var(--danger) 42%, transparent);
+  background: color-mix(in srgb, var(--danger) 12%, transparent);
+  color: var(--danger);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background var(--dur-snap) var(--ease-out);
+}
+.sh-bypass:hover {
+  background: color-mix(in srgb, var(--danger) 20%, transparent);
 }
 
 /* ══════════ 连通诊断 ══════════ */

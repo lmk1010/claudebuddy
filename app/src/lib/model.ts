@@ -32,7 +32,7 @@ import { tr } from "./i18n";
 export type ThemeMode = "light" | "dark" | "system";
 
 /** 顶层视图 */
-export type View = "home" | "sessions" | "session" | "accounts" | "network" | "settings" | "clean";
+export type View = "home" | "sessions" | "session" | "accounts" | "network" | "settings" | "clean" | "usage";
 
 /** 权限模式 —— 对应 claude --permission-mode */
 export type PermissionMode =
@@ -268,6 +268,16 @@ export interface Account {
   /** 头像底色 */
   tint: string;
 
+  /**
+   * 这个环境提交 git 时用的作者身份。
+   *
+   * 不设时会用到用户全局的 ~/.gitconfig，于是两个号提交出来的 commit
+   * 作者完全一样 —— 这是最难抹的关联痕迹，因为它永久留在仓库历史里。
+   * 留空 = 不注入，git 用环境自己那份 config（也在环境目录里）。
+   */
+  gitName?: string;
+  gitEmail?: string;
+
   /** 登录态（由主进程读回） */
   auth: AuthState;
   email?: string;
@@ -327,6 +337,23 @@ export interface ShellWindow {
   /** 启动 Claude Code 时用的权限模式（建窗口时从首页的选择记下来，恢复会话时照旧） */
   permission?: PermissionMode;
   /**
+   * 这个窗口绑定的 Claude Code 会话 id（UUID）。
+   *
+   * 起 claude 时用 --session-id 固定，jsonl 文件名就是它 —— 右栏的上下文用量
+   * 靠它精确定位，不再退化成「这个目录最新的一份」。
+   */
+  sessionId?: string;
+  /** 这个窗口是「接着某个历史会话」开的 —— 启动时走 --resume，不是新开 */
+  resumeSessionId?: string;
+  /**
+   * 从磁盘恢复回来的窗口（而不是这次刚新建的）。
+   *
+   * 用来决定启动方式：恢复的窗口那个 sessionId 上次已经真实用过、jsonl 就在那儿，
+   * 应该 --resume 接着它；刚新建的窗口 id 还是全新的，只能 --session-id。
+   * 两者混淆会让「关掉应用再打开」变成一堆开不起来的窗口。
+   */
+  restored?: boolean;
+  /**
    * 不经 claude，直接跑一条 shell 命令（跑完落到普通 shell）。
    * 「开终端测 IP」用它 —— 进去就看到结果，不用自己敲。
    */
@@ -352,6 +379,14 @@ export interface BuddyState {
   uiScale: number;
   onboarded: boolean;
   lastCwd: string | null;
+  /**
+   * 每个环境各自最后用过的目录。
+   *
+   * lastCwd 是全局一份，多个号同时用时，「在这个环境新建会话」会悄悄落到
+   * 另一个号上次的目录里 —— 两个号的项目夹不一样，这基本每次都会错。
+   * 所以按环境 id 分开记；lastCwd 留作没有记录时的兑底。
+   */
+  lastCwdByAccount?: Record<string, string>;
   permission: PermissionMode;
 
   /** 节奏看护 */
@@ -416,7 +451,8 @@ export interface AccountStatusSnapshot {
 export interface RhythmStats {
   lastHour: number;
   perMinute: number;
-  medianGap: number;
+  /** 间隔中位数（秒）；数据不够时是 null，界面上显示「—」而不是 0 */
+  medianGap: number | null;
   sessionTotal: number;
   sessionSeconds: number;
   buckets: number[];
@@ -531,15 +567,28 @@ export function createAccount(label: string, taken: string[], tint: string): Acc
      */
     auth: "unknown",
     proxy: { ...DIRECT_PROXY },
+    /**
+     * 新环境默认要求走代理。
+     *
+     * undefined 在布尔位置上是假，于是以前新建的环境默认**直接走家里宽带** ——
+     * 用户以为“用这个软件就安全了”，第一个会话却是国内 IP 直连。
+     * 安全产品的默认值必须在安全那一边：没配出口就拦下来引导去配，
+     * 而不是默默直连。真要直连的人可以自己关，那是明确的选择。
+     */
+    enforceProxy: true,
     identity: { userID: null, machineID: null, rotateOnNextLaunch: false },
     terminal: { ...DEFAULT_TERMINAL },
-    maxPermission: "acceptEdits",
+    maxPermission: "manual",
     createdAt: now,
     lastUsedAt: now,
   };
 }
 
-/** 默认账号：接管用户已有的 ~/.claude，不新建目录 */
+/**
+ * 默认账号：接管用户已有的 ~/.claude，不新建目录。
+ *
+ * 字段默认值理由同 createAccount。
+ */
 export function defaultAccount(): Account {
   const now = Date.now();
   return {
@@ -549,9 +598,10 @@ export function defaultAccount(): Account {
     tint: "#3d3b36",
     auth: "unknown",
     proxy: { ...DIRECT_PROXY },
+    enforceProxy: true,
     identity: { userID: null, machineID: null, rotateOnNextLaunch: false },
     terminal: { ...DEFAULT_TERMINAL },
-    maxPermission: "acceptEdits",
+    maxPermission: "manual",
     createdAt: now,
     lastUsedAt: now,
     note: "接管已有的 ~/.claude",

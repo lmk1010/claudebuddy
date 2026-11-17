@@ -30,6 +30,7 @@ export default function ExitList({
   onRename,
   onDelete,
   onMeasure,
+  onMeasureDirect,
   onRepaired,
   onSwapNode,
   onOpenShell,
@@ -45,6 +46,13 @@ export default function ExitList({
   onDelete?: (id: string) => void;
   /** 实测到一个出口的真实 IP 后，写回这个出口 */
   onMeasure?: (id: string, ip: string | null) => void;
+  /**
+   * 直连那条路测到的 IP。
+   *
+   * 直连没有出口 id，写不回 exits —— 它是环境自己的属性（lastExitIp），
+   * 所以单独一个回调。
+   */
+  onMeasureDirect?: (ip: string | null) => void;
   /**
    * 托管实例重启后端口可能变，回写给父层。
    *
@@ -78,6 +86,16 @@ export default function ExitList({
   const [fresh, setFresh] = useState<Record<string, { ip: string | null; reason?: string | null }>>({});
   /** 核验结果（国家/城市/ISP，两个来源交叉验证） */
   const [verify, setVerify] = useState<Record<string, ExitVerify>>({});
+  /**
+   * 直连那条路的测量状态。
+   *
+   * 单独一套，因为直连没有出口 id 可以挂 —— 它没有 host/port，
+   * 测法也完全不同（走本机网络，不是某个端口）。硬塞进 exits 的 key 里
+   * 会得到一个永远对不上的假 id。
+   */
+  const [directBusy, setDirectBusy] = useState(false);
+  const [directFresh, setDirectFresh] = useState<{ ip: string | null; reason?: string | null } | null>(null);
+  const [directVerify, setDirectVerify] = useState<ExitVerify | null>(null);
   /** 正在确认删除的出口 id（只对被占用的出口需要确认） */
   const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
   /** 正在查看「怎么配」的出口 id */
@@ -142,7 +160,15 @@ export default function ExitList({
        */
       if (r.ok) {
         try {
-          const v = await window.claudeBuddy.exitVerify(`${e.proxy.host}:${e.proxy.port}`);
+          /**
+           * 必须把出口自己的地址一起传下去。
+           *
+           * 之前只传了一个 key 字符串，而核验的 curl 走的是**本机**网络 ——
+           * 于是「国家 · 城市 · ISP」这一栏不管选哪个出口，显示的都是
+           * 本机出口的归属。看起来在核验出口，实际一直在核验本机。
+           */
+          const via = `${e.proxy.protocol === "socks5" ? "socks5" : "http"}://${e.proxy.host}:${e.proxy.port}`;
+          const v = await window.claudeBuddy.exitVerify(`${e.proxy.host}:${e.proxy.port}`, via);
           setVerify((m) => ({ ...m, [e.id]: v }));
         } catch {
           /* 核验失败就留空，不编造 */
@@ -159,8 +185,55 @@ export default function ExitList({
     }
   };
 
+  /**
+   * 测「直连」这条路。
+   *
+   * 为什么必须有：直连的出口会变 —— 本机 TUN 一开一关、换 WiFi、切热点，
+   * 出口 IP 立刻就不一样。之前这一行只显示存档里那个数，过一小时标个「旧」，
+   * 但**没有任何办法重测**：它没有 host/port，proxyTest 用不上，
+   * 「全部实测」也只遍历 exits。于是用户只能盯着一个旧数字，改不了。
+   */
+  const measureDirect = async () => {
+    const allow = await askDetect({
+      targets: ["api.ipify.org", "ipwho.is", "ipinfo.io"],
+      exposes: tr(
+        "这台电脑此刻的出口 IP 与归属（城市、运营商），以及请求时间。",
+        "This Mac's current exit IP and location (city, carrier), plus the request time.",
+      ),
+      why: tr(
+        "直连走的是本机网络，TUN 开关、换 WiFi 都会让它变 —— 只有实测一次才知道现在是什么。",
+        "Direct uses this Mac's own network; toggling TUN or switching Wi-Fi changes it. Only a measurement tells you what it is right now.",
+      ),
+    });
+    if (!allow) return;
+    setDirectBusy(true);
+    try {
+      const r = await window.claudeBuddy.exitTestDirect();
+      setDirectFresh({ ip: r.ok ? r.ip : null, reason: r.reason });
+      if (r.ok && r.ip) onMeasureDirect?.(r.ip);
+      /**
+       * IP 拿到了再核验归属。
+       *
+       * 直连传 null 作 via：核验的 curl 会加 `--noproxy '*'`，
+       * 才是真正"从本机网络走"的那个出口，而不是被进程里的代理变量顶掉。
+       */
+      if (r.ok) {
+        try {
+          const v = await window.claudeBuddy.exitVerify("direct", null);
+          setDirectVerify(v);
+        } catch {
+          /* 核验失败就留空，不编造 */
+        }
+      }
+    } catch (err) {
+      setDirectFresh({ ip: null, reason: (err as Error)?.message });
+    } finally {
+      setDirectBusy(false);
+    }
+  };
+
   const measureAll = async () => {
-    await Promise.all(exits.map(measure));
+    await Promise.all([...exits.map(measure), measureDirect()]);
   };
 
   /**
@@ -275,21 +348,26 @@ export default function ExitList({
   return (
     <>
       {/**
-       * TUN 提示 —— 中性，不是警告。
+       * TUN 提示 —— 说清楚哪部分不受影响、哪部分会出问题。
        *
-       * 老版本这里写的是"当前是 TUN 模式，多出口不生效"。那个结论是照着
-       * "进程级代理变量会被 TUN 绕过"推出来的，但**实测不成立**：环境连的是
-       * 127.0.0.1 回环，TUN 不劫持回环流量，托管出口照常生效（实测：托管
-       * 172.245.62.112 vs 直连 185.186.60.71，两个不同）。
-       * 把正常状态报成故障，只会让人不敢用。
+       * 老版本这里只有前半句「App 托管的出口不受影响」。那句话**是对的**
+       * （环境连 127.0.0.1 回环，TUN 不劫持回环，实测出口 IP 也是真的），
+       * 但它漏了后半段：我们自己的 mihomo 往节点服务器拨号是公网流量，
+       * **会被 TUN 抓走**，于是变成 环境 → 实例 → TUN → 用户的代理 → 节点
+       * 的两跳。实测同一台落地机：直连 0.14s，双层 2.27s，日志里满是
+       * `connect error: context deadline exceeded`。出口 IP 还是对的，
+       * 所以光看界面根本发现不了。
+       *
+       * 现在的修法是启动实例时把出站绑到物理网卡（interface-name），
+       * 绕开 utun。已经跑着的实例要重启一次才生效。
        */}
       {tun?.active && (
         <div className="tun-note">
           <span>
             <b>{tr("检测到 TUN 模式", "TUN mode detected")}</b>
             {tr(
-              "App 托管的出口不受影响：环境走 127.0.0.1 回环，TUN 不劫持回环流量。出口 IP 是真实的。",
-              "Managed exits are unaffected: the environment talks to 127.0.0.1 (loopback), which TUN does not hijack. The exit IP is real.",
+              "出口 IP 不受影响：环境连的是 127.0.0.1 回环，TUN 不劫持回环流量。但 App 自己的 mihomo 往节点拨号会经过 TUN，多走一跳、变慢、流量也被算两遍 —— 新启动的实例会自动把出站绑到物理网卡绕开它；已经在跑的实例需要重启一次才生效。直连那个出口此刻由本机 TUN 决定，点它右边的「实测」可以立刻量一次。",
+              "The exit IP is unaffected: the environment talks to loopback, which TUN does not hijack. But the app's own mihomo is captured by TUN when dialing the node — an extra hop, slower, and traffic counted twice. New instances now bind their outbound to the physical interface; restart a running instance for it to take effect. The Direct row is decided by TUN right now — hit “Test” next to it to measure it.",
             )}
           </span>
         </div>
@@ -316,47 +394,101 @@ export default function ExitList({
 
       <div className="em-card">
         {/* 直连也是一行：它是"没有出口"这个选择，不该只藏在别处 */}
-        <button
+        <div
           className={`ex-item${currentExitId ? "" : " on"}`}
+          role="button"
+          tabIndex={0}
           onClick={() => onUse(undefined)}
+          onKeyDown={(ev) => {
+            if (ev.key === "Enter" || ev.key === " ") {
+              ev.preventDefault();
+              onUse(undefined);
+            }
+          }}
         >
           <span className="ex-radio" />
           <span className="ex-main">
             <b>{tr("直连", "Direct")}</b>
-            <small>{tr("用这台电脑当前的网络，不经过代理", "This Mac's own network, no proxy")}</small>
+            <small>
+              {tun?.active
+                ? tr(
+                    "用本机当前的网络 —— 本机开着 TUN，真正出口由它决定",
+                    "This Mac's own network — TUN is on, so its exit decides",
+                  )
+                : tr("用这台电脑当前的网络，不经过代理", "This Mac's own network, no proxy")}
+            </small>
           </span>
-          <span className="ex-ip mono">
-            {(() => {
-              /**
-               * 直连那行显示的是什么，要说准。
-               *
-               * 它是**上次实测的缓存值**，不是"此刻的出口"。这台机器上 TUN 一开一关、
-               * 换 WiFi、切热点，直连出口就会变，而缓存还留着上一个 IP ——
-               * 用户看到一个国内 IP 会以为自己裸奔了，其实那是几天前的记录。
-               *
-               * 所以超过一周的记录必须标出来，别让旧数字冒充现状。
-               */
-              const d = accounts.find((a) => !a.exitId);
-              const ip = d?.lastExitIp;
-              if (!ip) return tr("未测", "—");
-              /**
-               * 直连出口的缓存必须很快过期。
-               *
-               * 它走的是本机网络 —— 换 WiFi、切热点、开/关 TUN、甚至运营商换出口，
-               * 这个数字立刻就变了。实测过：早上记的是合肥电信，几小时后已经是另一个地址。
-               * 所以这里不像固定出口那样给一周，而是一小时。
-               */
-              const age = d?.lastExitCheckedAt ? Date.now() - d.lastExitCheckedAt : Infinity;
-              const stale = age > 3600e3;
-              return (
+          <span className="ex-tail">
+            <span className={`ex-ip mono${directFresh ? (directFresh.ip ? " ok" : " fail") : ""}`}>
+              {directBusy
+                ? tr("测量中", "…")
+                : directFresh
+                  ? (directFresh.ip ?? tr("连不上", "Failed"))
+                  : (() => {
+                      /**
+                       * 没实测过就显示存档里的值。
+                       *
+                       * 它是**上次实测的缓存**，不是"此刻的出口"：TUN 一开一关、
+                       * 换 WiFi、切热点，直连出口就会变，而缓存还留着上一个 IP。
+                       * 所以超过一小时标「旧」—— 但光标数字不给办法不行，
+                       * 右边那个「实测」按钮才是关键：让用户随时能把它刷新掉。
+                       */
+                      const d = accounts.find((a) => !a.exitId);
+                      const ip = d?.lastExitIp;
+                      if (!ip) return tr("未测", "—");
+                      const age = d?.lastExitCheckedAt ? Date.now() - d.lastExitCheckedAt : Infinity;
+                      const stale = age > 3600e3;
+                      return (
+                        <>
+                          {ip}
+                          {stale && <em className="ex-stale">{tr("旧", "old")}</em>}
+                        </>
+                      );
+                    })()}
+            </span>
+            <button
+              className="ex-measure"
+              disabled={directBusy}
+              onClick={(ev) => {
+                ev.stopPropagation();
+                void measureDirect();
+              }}
+              title={tr("实测这台电脑此刻的出口 IP", "Measure this Mac's exit now")}
+            >
+              {directBusy ? tr("测量中", "…") : tr("实测", "Test")}
+            </button>
+          </span>
+        </div>
+        {directFresh && !directFresh.ip && directFresh.reason && (
+          <div className="ex-fail">{directFresh.reason}</div>
+        )}
+        {directFresh?.ip && directVerify && (
+          <div
+            className={`ex-geo v-${
+              directVerify.consistent === true ? "ok" : directVerify.consistent === false ? "bad" : "unk"
+            }`}
+          >
+            <span className="ex-geo-main">
+              {directVerify.primary && (
                 <>
-                  {ip}
-                  {stale && <em className="ex-stale">{tr("旧", "old")}</em>}
+                  <b>{directVerify.primary.country || "?"}</b>
+                  {directVerify.primary.city && <span>{directVerify.primary.city}</span>}
+                  {directVerify.primary.isp && <small>{directVerify.primary.isp}</small>}
                 </>
-              );
-            })()}
-          </span>
-        </button>
+              )}
+              <span className="ex-geo-tag">
+                {directVerify.consistent === true
+                  ? tr("两源一致", "2 sources agree")
+                  : directVerify.consistent === false
+                    ? tr("两源不一致", "Sources disagree")
+                    : tr("单源，未核验", "Single source")}
+              </span>
+            </span>
+            {directVerify.consistent !== true && directVerify.reason && (
+              <small className="ex-geo-why">{directVerify.reason}</small>
+            )}
+          </div>
+        )}
 
         {exits.map((e) => {
           const users = usersOf(e);

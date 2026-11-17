@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import type { Account } from "../lib/model";
 import type { BrowserOption } from "../lib/bridge";
-import { browserLabel, loadBrowsers } from "./LoginButton";
+import { browserLabel, defaultBrowser, loadBrowsers } from "./LoginButton";
 import { IconCheck, IconKey } from "./iconAliases";
 import { tr } from "../lib/i18n";
 
@@ -46,7 +46,7 @@ export default function BrowserSection({
     void loadBrowsers().then(setList);
   }, []);
 
-  const cur = account.loginBrowser ?? "system";
+  const cur = account.loginBrowser ?? defaultBrowser(list);
   const curLabel = browserLabel(list, cur);
 
   /** 按 group 分段，保持后端给的顺序 */

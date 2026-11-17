@@ -31,11 +31,27 @@ function norm({ ip, country, city, isp }) {
   };
 }
 
-function curl(url, timeoutMs = 8000) {
+/**
+ * 发一次查询。
+ *
+ * `via` 是这条出口自己的代理地址（`http://host:port` / `socks5://host:port`）。
+ *
+ * 这一项是这次修的核心 bug：以前这里直接 curl 目标地址，用的是**本机自己**
+ * 的网络，所以查回来的国家/城市/ISP 永远是本机出口（TUN 或系统代理）的归属 ——
+ * 不管界面上选的是哪个出口。看起来在核验出口，实际一直在核验本机。
+ *
+ * 直连时也不能省 `--noproxy '*'`：主进程可能继承着 HTTPS_PROXY，
+ * 不明确禁掉就会把「直连」测成「代理」，两者又混成一个数。
+ */
+function curl(url, via = null, timeoutMs = 8000) {
   return new Promise((resolve) => {
-    execFile("curl", ["-sS", "--max-time", String(Math.ceil(timeoutMs / 1000)), url], {
-      timeout: timeoutMs + 1500,
-    }, (err, out) => resolve(err ? null : String(out)));
+    const args = ["-sS", "--max-time", String(Math.ceil(timeoutMs / 1000))];
+    if (via) args.push("-x", via);
+    else args.push("--noproxy", "*");
+    args.push(url);
+    execFile("curl", args, { timeout: timeoutMs + 1500 }, (err, out) =>
+      resolve(err ? null : String(out)),
+    );
   });
 }
 
@@ -44,8 +60,8 @@ function isIp(s) {
 }
 
 /** ipwho.is —— 无需 key，HTTPS，字段齐全 */
-async function fromIpwhois() {
-  const raw = await curl("https://ipwho.is/");
+async function fromIpwhois(via) {
+  const raw = await curl("https://ipwho.is/", via);
   if (!raw) return null;
   try {
     const j = JSON.parse(raw);
@@ -69,8 +85,8 @@ async function fromIpwhois() {
  * 之前用的是 ipapi.co，实测直接返回 `RateLimited`（免费额度按 IP 计，
  * 走代理时等于和别人共用配额，很容易打满）。换掉。
  */
-async function fromIpinfo() {
-  const raw = await curl("https://ipinfo.io/json");
+async function fromIpinfo(via) {
+  const raw = await curl("https://ipinfo.io/json", via);
   if (!raw) return null;
   try {
     const j = JSON.parse(raw);
@@ -93,8 +109,8 @@ async function fromIpinfo() {
  * 城市和 ISP 只做「参考」不参与判定：不同库的城市命名、
  * ISP 简称本来就常不一致，拿它当硬指标会天天误报。
  */
-async function verify() {
-  const [a, b] = await Promise.all([fromIpwhois(), fromIpinfo()]);
+async function verify(via = null) {
+  const [a, b] = await Promise.all([fromIpwhois(via), fromIpinfo(via)]);
 
   if (!a && !b) {
     return {
@@ -142,15 +158,21 @@ async function verify() {
   return { ok: true, consistent: true, reason: null, primary: a, secondary: b };
 }
 
-/** 带缓存的版本：同一个出口短时间内不重复打两个外部服务 */
-async function verifyCached(exitKey) {
+/**
+ * 带缓存的版本：同一个出口短时间内不重复打两个外部服务。
+ *
+ * 缓存键必须带上 `via` —— 只按出口名缓存的话，同一个出口换了节点、
+ * 或者两个出口碰巧共用 key，就会把 A 的归属当成 B 的显示出来。
+ */
+async function verifyCached(exitKey, via = null) {
   const now = Date.now();
-  const hit = cache.get(exitKey);
+  const key = `${exitKey}|${via ?? "direct"}`;
+  const hit = cache.get(key);
   if (hit && now - hit.at < TTL_MS) return hit.value;
 
-  const value = await verify();
-  cache.set(exitKey, { value, at: now });
+  const value = await verify(via);
+  cache.set(key, { value, at: now });
   return value;
 }
 
-module.exports = { verify, verifyCached };
+module.exports = { verifyCached };

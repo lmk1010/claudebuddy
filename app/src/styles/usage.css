@@ -1,0 +1,549 @@
+/**
+ * 用量统计页。
+ *
+ * 设计原则和整站一致：纸色底、发丝线、不用卡片阴影堆层次。
+ * 大数字用衬线体 + 细字重 —— 跟首页问候语同一套语气，
+ * 而不是仪表盘那种“粗黑数字 + 彩色圆环”的廉价感。
+ *
+ * 层次只有三级：
+ *   1. 三个大指标（用户只看这三个）
+ *   2. 柱状图（看趋势）
+ *   3. 构成 / 模型（想深究才往下看）
+ */
+
+.us-head-r {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: none;
+}
+
+/* ── 环境切换 ── */
+.us-acct {
+  display: inline-flex;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 10px;
+  background: var(--tl);
+  max-width: 340px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.us-acct::-webkit-scrollbar {
+  display: none;
+}
+.us-acct-b {
+  height: 28px;
+  padding: 0 10px 0 6px;
+  border-radius: 7px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  color: var(--t3);
+  white-space: nowrap;
+  transition: background var(--dur-snap) var(--ease-out);
+}
+.us-acct-b:hover:not(.on) {
+  color: var(--t1);
+}
+.us-acct-b.on {
+  background: var(--pp);
+  color: var(--t1);
+  font-weight: 500;
+  box-shadow: 0 1px 2px rgba(20, 20, 19, 0.08);
+}
+.us-acct-av {
+  width: 18px;
+  height: 18px;
+  border-radius: 5px;
+  display: grid;
+  place-items: center;
+  font-size: 10px;
+  color: #fff;
+  flex: none;
+}
+
+/* ── 三个主指标 ── */
+.us-metrics {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 1px;
+  margin-bottom: 28px;
+  background: var(--ln);
+  border: var(--hair) solid var(--ln);
+  border-radius: 14px;
+  overflow: hidden;
+}
+.us-metric {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 22px 24px;
+  background: var(--pp);
+}
+.us-metric-k {
+  font-size: 12px;
+  color: var(--t3);
+  letter-spacing: 0.01em;
+}
+/* 大数字：衬线 + 细字重，跟首页那句问候语同样的语气 */
+.us-metric-v {
+  font-family: var(--serif);
+  font-weight: 400;
+  font-size: 40px;
+  line-height: 1;
+  letter-spacing: -0.02em;
+  color: var(--t1);
+  font-variant-numeric: tabular-nums;
+}
+.us-metric-s {
+  font-size: 11.5px;
+  color: var(--t4);
+}
+/* 第一个指标（总 token）是本页的主角，再大一号 */
+.us-metric.on .us-metric-v {
+  font-size: 52px;
+}
+
+/* ── 卡片 ── */
+.us-card {
+  border: var(--hair) solid var(--ln);
+  border-radius: 14px;
+  padding: 18px 20px 16px;
+  margin-bottom: 16px;
+  background: var(--pp);
+}
+.us-card-h {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 16px;
+}
+.us-card-t {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  min-width: 0;
+}
+.us-card-t b {
+  font-weight: 500;
+  font-size: 13.5px;
+}
+.us-card-t span {
+  font-size: 11.5px;
+  color: var(--t4);
+}
+.us-hint {
+  margin-top: 10px;
+  font-size: 11px;
+  color: var(--t4);
+}
+
+/* ── 柱状图 ── */
+.us-bars {
+  display: flex;
+  align-items: flex-end;
+  /* 30 天时每根柱约 (宽 - gap*(n-1))/n；90 天时自动变细，不需要额外逻辑 */
+  gap: 5px;
+  height: 200px;
+  padding-top: 22px;
+  box-sizing: content-box;
+}
+.us-bars .us-bar {
+  height: 200px;
+}
+/*
+ * 柱子留圆角 + 上下留白。
+ *
+ * 原来柱体从底部顶到 100%，30 天连成一片，看着像一块灰砖 ——
+ * 分不清是个别柱子还是整体底纹。加圆角 + 收窄宽度，
+ * 每根才有独立轮廓。
+ */
+.us-bar {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  align-items: center;
+  border-radius: 4px;
+  transition: background var(--dur-snap) var(--ease-out);
+}
+.us-bar:hover,
+.us-bar.on {
+  background: color-mix(in srgb, var(--ink) 4%, transparent);
+}
+/* 柱体：从底部长上来。
+   宽度跟 .us-bar 同宽减去两侧留白，用百分比而不是固定 px ——
+   90 天时柱子会自然变细，不需要为不同区间写不同规则。 */
+.us-bar-f {
+  width: calc(100% - 4px);
+  min-height: 2px;
+  border-radius: 3px 3px 2px 2px;
+  background: color-mix(in srgb, var(--ink) 30%, transparent);
+  transition: background var(--dur-snap) var(--ease-out);
+}
+.us-bar:hover .us-bar-f,
+.us-bar.on .us-bar-f {
+  background: color-mix(in srgb, var(--ink) 42%, transparent);
+}
+/*
+ * 数值标签只在 hover / 聚焦时出现。
+ * 每天都挂一个数字，30 天就是 30 个数字，柱子本身反而看不清了。
+ */
+/*
+ * 数值标签。
+ *
+ * 定位在柱子**上沿之上**，而不是容器顶端 —— 容器顶部是固定高度，
+ * 柱子高的时候数值会压在柱顶上糊成一团（实测峰值那根就压住了）。
+ * 挂在 .us-bar-f 的兄弟位、用底部对齐让标签跟着柱高走。
+ */
+.us-bar-v {
+  position: absolute;
+  bottom: calc(var(--bar-h, 0%) + 4px);
+  left: 50%;
+  transform: translateX(-50%);
+  font-size: 10.5px;
+  font-family: var(--mono);
+  color: var(--t2);
+  opacity: 0;
+  transition: opacity var(--dur-snap) var(--ease-out);
+  white-space: nowrap;
+  pointer-events: none;
+  /* 给底下留一条极浅的纸色描边：压到相邻柱子时也能读清 */
+  text-shadow: 0 0 3px var(--pp), 0 0 3px var(--pp);
+}
+.us-bar:hover .us-bar-v,
+.us-bar.on .us-bar-v,
+.us-bar.peak .us-bar-v,
+.us-bar:focus-visible .us-bar-v {
+  opacity: 1;
+}
+/* 峰值那个数弱一档：它是刻度锚点，不该比 hover 态更抢眼 */
+.us-bar.peak:not(:hover) .us-bar-v {
+  color: var(--t4);
+}
+/* 横轴日期：30/90 天太挤，只留每隔几个和一个 hover 态 */
+.us-bar-x {
+  position: absolute;
+  bottom: -18px;
+  font-size: 9.5px;
+  font-family: var(--mono);
+  color: var(--t4);
+  white-space: nowrap;
+  opacity: 0;
+  transition: opacity var(--dur-snap) var(--ease-out);
+}
+.us-bar:hover .us-bar-x,
+.us-bar.on .us-bar-x {
+  opacity: 1;
+}
+/* 首尾两天和每月 1 号常驻显示，其余靠 hover —— 一眼能定位时间段 */
+.us-bar:first-child .us-bar-x,
+.us-bar:last-child .us-bar-x {
+  opacity: 1;
+}
+.us-bars {
+  margin-bottom: 20px;
+  /* 基线：柱子从这条线上长出来，不然底部是虚的，看不出刻度起点 */
+  border-bottom: var(--hair) solid var(--ln);
+}
+
+/* ── 当天详情 ── */
+.us-day-grid {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 1px;
+  background: var(--ln);
+  border-radius: 10px;
+  overflow: hidden;
+}
+.us-day-grid > div {
+  background: var(--pp);
+  padding: 14px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.us-day-grid span {
+  font-size: 11.5px;
+  color: var(--t3);
+}
+.us-day-grid b {
+  font-family: var(--serif);
+  font-weight: 400;
+  font-size: 22px;
+  color: var(--t1);
+  font-variant-numeric: tabular-nums;
+}
+
+/* ── 构成条 ── */
+.us-comp-bar {
+  display: flex;
+  height: 8px;
+  border-radius: 4px;
+  overflow: hidden;
+  background: var(--tl);
+}
+.us-comp-bar i {
+  height: 100%;
+  transition: width var(--dur-base) var(--ease-out);
+}
+/*
+ * 四段用同一色系但**拉开足够的深浅差**。
+ *
+ * 上一版是 46/30/18 三档灰，再加上一个 teal —— 在缩略尺寸下
+ * 写缓存(30)和输入(18)几乎看不出区别，图例就白给了。
+ * 现在读缓存最深、写缓存中灰、输入浅灰、输出用 teal（唯一带色相的），
+ * 一眼能分出「缓存占大头、输出很少」这个事实。
+ */
+.us-comp-cr {
+  background: color-mix(in srgb, var(--ink) 62%, transparent);
+}
+.us-comp-cw {
+  background: color-mix(in srgb, var(--ink) 34%, transparent);
+}
+.us-comp-in {
+  background: color-mix(in srgb, var(--ink) 14%, transparent);
+}
+.us-comp-out {
+  background: color-mix(in srgb, var(--teal) 78%, transparent);
+}
+.us-comp-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 18px;
+  margin-top: 12px;
+  font-size: 11.5px;
+  color: var(--t3);
+}
+.us-comp-legend span {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.us-comp-legend b {
+  font-family: var(--mono);
+  font-weight: 400;
+  color: var(--t1);
+}
+.us-comp-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 2px;
+  display: inline-block;
+}
+
+/* ── 模型行 ── */
+.us-models {
+  margin-top: 16px;
+  border-top: var(--hair) solid var(--ln);
+}
+.us-model {
+  display: grid;
+  grid-template-columns: 1fr 90px 70px;
+  gap: 12px;
+  align-items: center;
+  padding: 9px 0;
+  border-bottom: var(--hair) solid var(--ln);
+  font-size: 12.5px;
+}
+.us-model:last-child {
+  border-bottom: 0;
+}
+.us-model-n {
+  font-family: var(--mono);
+  color: var(--t2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.us-model-v,
+.us-model-u {
+  font-family: var(--mono);
+  text-align: right;
+  color: var(--t1);
+  font-variant-numeric: tabular-nums;
+}
+.us-model-u {
+  color: var(--t3);
+}
+
+/* ── 状态 ── */
+.us-load {
+  padding: 40px 0;
+  text-align: center;
+  font-size: 12.5px;
+  color: var(--t3);
+}
+.us-err {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 12px 16px;
+  margin-bottom: 16px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--danger) 8%, var(--paper));
+  border: var(--hair) solid color-mix(in srgb, var(--danger) 30%, transparent);
+  font-size: 12.5px;
+}
+.us-err b {
+  font-weight: 600;
+}
+.us-err span {
+  color: var(--t3);
+}
+
+/* ── 设置菜单 ── */
+.us-menu-mask {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+}
+.us-menu {
+  position: fixed;
+  z-index: 41;
+  width: 320px;
+  padding: 14px 16px;
+  border-radius: 12px;
+  background: var(--pp);
+  border: var(--hair) solid var(--ln);
+  box-shadow: 0 12px 32px rgba(20, 20, 19, 0.14);
+}
+.us-menu-t {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--t1);
+  margin-bottom: 8px;
+}
+.us-menu p {
+  font-size: 11.5px;
+  line-height: 1.65;
+  color: var(--t3);
+  margin: 0 0 8px;
+}
+.us-menu p:last-child {
+  margin-bottom: 0;
+}
+/* 清理入口：跟上面两段说明隔开一条线，看着像一个动作而不是第三段文字 */
+.us-menu-b {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  width: 100%;
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: var(--hair) solid var(--ln);
+  font-size: 12px;
+  color: var(--t1);
+  text-align: left;
+}
+.us-menu-b:hover {
+  color: var(--danger);
+}
+.us-menu-b span {
+  font-size: 11px;
+  color: var(--t4);
+}
+
+/* ── 速览 ── */
+.us-glance {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 1px;
+  background: var(--ln);
+  border-radius: 10px;
+  overflow: hidden;
+}
+.us-glance-i {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 14px 16px;
+  background: var(--pp);
+}
+.us-glance-i span {
+  font-size: 11.5px;
+  color: var(--t3);
+}
+.us-glance-i b {
+  font-family: var(--serif);
+  font-weight: 400;
+  font-size: 20px;
+  line-height: 1.15;
+  color: var(--t1);
+  font-variant-numeric: tabular-nums;
+}
+.us-glance-i i {
+  font-size: 11px;
+  font-style: normal;
+  color: var(--t4);
+}
+
+/* ── 导出 ── */
+/* 导出时用最小旋转点，不要 text，避免按钮宽度跳动 */
+.us-spin {
+  width: 12px;
+  height: 12px;
+  border: 1.5px solid color-mix(in srgb, var(--ink) 20%, transparent);
+  border-top-color: var(--ink);
+  border-radius: 50%;
+  animation: us-spin 0.7s linear infinite;
+}
+@keyframes us-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+/* 导出结果条：贴在页面底部居中，不遮挡内容 */
+.us-saved {
+  position: sticky;
+  bottom: 16px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 8px auto 0;
+  padding: 10px 14px;
+  max-width: 640px;
+  border-radius: 10px;
+  background: var(--pp);
+  border: var(--hair) solid var(--ln);
+  box-shadow: 0 6px 20px rgba(20, 20, 19, 0.12);
+  font-size: 12px;
+}
+.us-saved b {
+  flex: none;
+  font-weight: 500;
+  color: var(--success);
+}
+.us-saved span {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  direction: rtl;
+  text-align: left;
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--t3);
+}
+
+/* ── 窄窗口 ── */
+@media (max-width: 900px) {
+  .us-metrics {
+    grid-template-columns: 1fr;
+  }
+  .us-day-grid {
+    grid-template-columns: repeat(2, 1fr);
+  }
+  .us-head-r {
+    flex-wrap: wrap;
+    justify-content: flex-end;
+  }
+}

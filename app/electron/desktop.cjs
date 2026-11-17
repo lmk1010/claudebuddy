@@ -162,4 +162,4 @@ function probe({ force = false } = {}) {
   return cached;
 }
 
-module.exports = { probe, SUPPORT_DIR, SAFE_STORAGE_SERVICE };
+module.exports = { probe };

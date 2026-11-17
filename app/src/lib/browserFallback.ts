@@ -44,12 +44,72 @@ export function installBrowserFallback(): void {
       lastUsedAt: now - 3600_000,
     },
   ];
+  /**
+   * 预览用的会话。
+   *
+   * 空的预览看不出侧栏的分组、上下文条、运行状态 —— 那些正是要看的东西。
+   * 两个环境各两条，时间错开，其中一条带长标题，用来验证截断。
+   */
+  const previewWindows = [
+    {
+      id: "w-p1",
+      accountId: "default",
+      title: "重构支付回调",
+      cwd: "/Users/mk/code/payments",
+      runsClaude: true,
+      permission: "manual" as const,
+      sessionId: "11111111-1111-4111-8111-111111111111",
+      createdAt: now - 7200_000,
+      lastActivityAt: now - 60_000,
+    },
+    {
+      id: "w-p2",
+      accountId: "default",
+      title: "排查登录态丢失（只在生产环境复现）",
+      cwd: "/Users/mk/code/auth",
+      runsClaude: true,
+      permission: "manual" as const,
+      sessionId: "22222222-2222-4222-8222-222222222222",
+      createdAt: now - 86400_000,
+      lastActivityAt: now - 3 * 3600_000,
+    },
+    {
+      id: "w-p3",
+      accountId: "acc-main",
+      title: "给客户出的数据看板",
+      cwd: "/Users/mk/work/dashboard",
+      runsClaude: true,
+      permission: "manual" as const,
+      sessionId: "33333333-3333-4333-8333-333333333333",
+      createdAt: now - 3600_000,
+      lastActivityAt: now - 20 * 60_000,
+    },
+    {
+      id: "w-p4",
+      accountId: "acc-main",
+      title: "迁移脚本",
+      cwd: "/Users/mk/work/migrate",
+      runsClaude: true,
+      permission: "manual" as const,
+      sessionId: "44444444-4444-4444-8444-444444444444",
+      createdAt: now - 5 * 86400_000,
+      lastActivityAt: now - 26 * 3600_000,
+    },
+  ];
   const previewState = {
     accounts: previewAccounts,
-    windows: [],
+    windows: previewWindows,
     activeWindowId: null,
     activeAccountId: "default",
-    view: "home" as const,
+    view: (
+      // 只在浏览器预览里生效：?view=usage 之类直接落在某个页面，方便逐页看布局。
+      // Electron 里这段代码根本不会执行，所以对真实应用零影响。
+      ["home", "sessions", "accounts", "network", "settings", "clean", "usage"].includes(
+        new URLSearchParams(typeof location === "undefined" ? "" : location.search).get("view") ?? "",
+      )
+        ? (new URLSearchParams(location.search).get("view") as "home")
+        : "home"
+    ) as "home",
     theme: "system" as const,
     uiScale: 1,
     onboarded: true,
@@ -112,7 +172,8 @@ export function installBrowserFallback(): void {
     resizeTerm: () => {},
     killTerm: () => {},
     attachTerm: async () => ({ alive: false, buffer: "" }),
-    liveTerms: async () => [],
+    // 预览里前两条当作"正在跑"，这样侧栏绿点、上下文条都有机会显示
+    liveTerms: async () => ["w-p1", "w-p3"],
     // 浏览器预览没有发布源，但界面得能看 —— 给一个"已是最新"的静止态。
     // 只有 latest 这一个分支可达：available/downloading 永远不会出现，不存在假下载。
     updateState: async () => ({ state: "latest", current: "0.2.3", latest: "0.2.3", percent: 0, error: null, enabled: true }),
@@ -130,6 +191,8 @@ export function installBrowserFallback(): void {
     tunProbe: async () => ({ active: false, partial: false, reason: null, error: "browser preview" }),
     portOpen: async () => ({ open: false }),
     exitVerify: async () => ({ ok: false, consistent: null, reason: "browser preview", primary: null, secondary: null }),
+    /** 浏览器预览里没有本机网络可测 —— 给一个明确失败，不给假 IP */
+    exitTestDirect: async () => ({ ok: false, ip: null, reason: "browser preview" }),
     auditAppend: async () => ({ ok: true }),
     auditList: async () => [],
     proxyTest: async () => ({ ok: false, ip: null, reason: unsupported }),
@@ -340,6 +403,83 @@ export function installBrowserFallback(): void {
     gitInfo: async () => ({ branch: "main", changes: [], totalAdd: 0, totalDel: 0 }),
     recentProjects: async () => previewRecent,
     sessionUsage: async () => null,
+
+    /**
+     * 浏览器预览没有主进程，读不到 jsonl。
+     *
+     * 这里造一组形状正确、数值明显是假的样例 —— 它是给设计预览用的，
+     * 不能返回空，否则整个统计页在预览里永远是“没有数据”。
+     * 数字刻意用整齐的阶梯，一眼能看出不是真实数据。
+     */
+    usageStats: async ({ days = 30 }: { accountId: string; days?: number } = { accountId: "default" }) => {
+      const out = [];
+      const now = new Date();
+      for (let i = days - 1; i >= 0; i--) {
+        const d = new Date(now.getFullYear(), now.getMonth(), now.getDate() - i);
+        const p = (n: number) => String(n).padStart(2, "0");
+        const wave = Math.sin(i / 3) * 0.4 + 1;
+        const tokens = Math.round(120e6 * wave);
+        out.push({
+          day: `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`,
+          tokens,
+          usd: Number(((tokens / 1e6) * 1.74).toFixed(2)),
+          messages: Math.round(tokens / 40000),
+          requests: Math.round(tokens / 40000),
+          input: 4000,
+          output: Math.round(tokens * 0.002),
+          cacheRead: Math.round(tokens * 0.96),
+          cacheWrite: Math.round(tokens * 0.03),
+          sessions: 2 + (i % 3),
+          tps: 210 + (i % 40),
+        });
+      }
+      const totals = out.reduce(
+        (a, d) => ({
+          tokens: a.tokens + d.tokens,
+          usd: a.usd + d.usd,
+          messages: a.messages + d.messages,
+          requests: a.requests + d.requests,
+          input: a.input + d.input,
+          output: a.output + d.output,
+          cacheRead: a.cacheRead + d.cacheRead,
+          cacheWrite: a.cacheWrite + d.cacheWrite,
+        }),
+        { tokens: 0, usd: 0, messages: 0, requests: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      );
+      return {
+        ok: true,
+        days: out,
+        totals,
+        cacheHitRate: 96.4,
+        models: [{ model: "claude-opus-5-5 (preview)", tokens: totals.tokens, usd: totals.usd, messages: totals.messages }],
+        sessions: 12,
+        span: days,
+        generatedAt: Date.now(),
+      };
+    },
+    usageDropCache: async () => ({ ok: true }),
+
+    /**
+     * 侧栏的上下文条。
+     *
+     * 返回一组递增的假值，让预览里能看出「快满了」的三种颜色都在。
+     * 真实应用里这是读本地 jsonl 尾部的，浏览器里读不到。
+     */
+    usageContexts: async ({ items }: { items: { windowId: string }[] }) => {
+      const out: Record<string, { input: number; model: string | null } | null> = {};
+      items.forEach((it, i) => {
+        const pct = [18, 55, 76, 93][i % 4];
+        out[it.windowId] = { input: Math.round(1_000_000 * (pct / 100)), model: "claude-opus-5-5" };
+      });
+      return out;
+    },
+
+    /*
+      导出在浏览器预览里没有意义 —— 没有主进程，也就没有 capturePage。
+      明确返回失败并说明原因，而不是假装成功让用户去「下载」目录找一个不存在的文件。
+    */
+    exportRegion: async () => ({ ok: false, reason: "浏览器预览模式无法导出，请在应用里使用" }),
+    revealFile: async () => ({ ok: false }),
 
     onSystemTheme: () => () => {},
   };

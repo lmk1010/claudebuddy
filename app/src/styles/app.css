@@ -132,6 +132,85 @@
   justify-content: space-between;
 }
 
+/**
+ * 环境分组标题。
+ *
+ * 比「最近」那个总标题轻一档：分组是辅助结构，不是内容。
+ * 上面留 12px 而不是 18px —— 连续几组叠起来会太散。
+ */
+.gl-env {
+  padding: 12px 10px 4px;
+  align-items: center;
+}
+.gl-env > span:first-child {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  /* 环境名是用户自己起的中文，别被 uppercase / 字距弄变形 */
+  letter-spacing: 0.02em;
+  text-transform: none;
+  font-family: inherit;
+  font-size: 11px;
+  color: var(--t3);
+}
+.gl-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 2px;
+  flex: none;
+}
+
+/**
+ * 上下文占用：一行 2px 的底边。
+ *
+ * 贴在行的下沿、左右留 10px 缩进，看起来像行的"阴影"而不是另一条内容 ——
+ * 侧栏宽度最稀缺，加百分比文本要吃掉 30px，而用户只需要知道"快满了没有"。
+ */
+.rw.has-ctx {
+  position: relative;
+}
+.ws-ctx {
+  position: absolute;
+  left: 10px;
+  right: 10px;
+  bottom: 1px;
+  height: 2px;
+  border-radius: 1px;
+  pointer-events: none;
+  /**
+   * 用「轨道 + 填充」两段，而不是一条渐隐的线。
+   *
+   * 之前是从实色渐隐到透明，短的时候还看得见，长了就变成一条淡淡的絮 ——
+   * 分不出 55% 和 76% 的差别，那这条线就白画了。
+   * 现在是：整条轨道永远是极淡的底线（暗示容量），
+   * 上面叠一段实色填充（暗示已用），两者的交界就是百分比，一眼可比。
+   */
+  background: color-mix(in srgb, var(--ink) 7%, transparent);
+  overflow: hidden;
+}
+.ws-ctx::before {
+  content: "";
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: var(--p, 0%);
+  background: color-mix(in srgb, var(--ink) 42%, transparent);
+}
+/* 用了七成以上变暖色，九成以上变警示色 —— 只是提醒，不拦截 */
+.ws-ctx.warm::before {
+  background: color-mix(in srgb, var(--amber) 92%, transparent);
+}
+.ws-ctx.full::before {
+  background: color-mix(in srgb, var(--danger) 92%, transparent);
+}
+/* 分组之间不需要额外间距：.gl-env 的 padding 已经是间隔 */
+.ws-group + .ws-group {
+  margin-top: 2px;
+}
+
 /* 样机 177 */
 /* 会话行。
    gap 之前是 9px，跟上面导航项的 10px 差 1px —— 两行堆在一起时
@@ -1132,6 +1211,12 @@
   font-weight: 400;
   color: var(--t1);
 }
+/* 「还剩多少」比「已用多少」更常用，但更次要 —— 跟在主读数后面，弱一档 */
+.in-cap-sub {
+  display: inline-block;
+  margin-left: 8px;
+  color: var(--t4);
+}
 /* 样机 402 */
 .ctx {
   height: 6px;
@@ -1278,6 +1363,26 @@
   width: 100%;
   margin: 0 auto;
   overflow-y: auto;
+}
+/**
+ * 顶部那 32px 留白也能拖窗口。
+ *
+ * 窗口是 hiddenInset（无标题栏），除 .wh / .sh 那几条之外，页面型界面（环境列表
+ * 这种）顶上是一片空白 —— 用户的第一反应就是按住标题栏拖窗口，结果按下去纹丝不动。
+ *
+ * 用伪元素只在「顶部留白」这块区域开洞，而不是像某些补丁那样铺一条盖住整页的
+ * 拖拽层：那种做法会把页面上的按钮一起吃掉（z-index 压在上面时点击落到遮罩上）。
+ * 这里高度取 padding-top，刚好是留白本身，内容区一点不占。
+ */
+.pg::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 32px;
+  -webkit-app-region: drag;
+  pointer-events: none;
 }
 .pg-h {
   display: flex;

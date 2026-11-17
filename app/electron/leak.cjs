@@ -140,4 +140,4 @@ function probe({ force = false } = {}) {
   return cached;
 }
 
-module.exports = { probe, STUN_PORTS };
+module.exports = { probe };

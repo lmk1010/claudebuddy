@@ -9,13 +9,14 @@ import Settings, { type SettingsCat } from "./components/Settings";
 import CommandPalette from "./components/CommandPalette";
 import CleanPage from "./components/CleanPage";
 import NetTestPage from "./components/NetTestPage";
+import UsagePage from "./components/Usage";
 import Guide from "./components/Guide";
 import { setLang, systemLang, tr } from "./lib/i18n";
 import { askDetect } from "./lib/detect";
 import DetectGate from "./components/DetectGate";
 import { invalidateNetReport, resetNetReports } from "./components/NetReport";
 import { setPendingPrompt } from "./lib/pendingPrompt";
-import { browserLabel, loadBrowsers } from "./components/LoginButton";
+import { browserLabel, defaultBrowser, loadBrowsers } from "./components/LoginButton";
 import Onboarding from "./components/Onboarding";
 import Modal, { ConfirmDialog } from "./components/Modal";
 
@@ -77,9 +78,11 @@ import type {
   LeakReport,
   DesktopProbe,
   SessionSummary,
+  TunProbe,
 } from "./lib/bridge";
 import "./styles/app.css";
 import "./styles/ui.css";
+import "./styles/usage.css";
 import "./styles/guide.css";
 
 /**
@@ -105,7 +108,14 @@ const EMPTY_STATE: BuddyState = {
   uiScale: 1,
   onboarded: false,
   lastCwd: null,
-  permission: "acceptEdits",
+  /**
+   * 会话权限默认「逐次确认」。
+   *
+   * 以前默认 acceptEdits：文件改动不再问。对一个主打「安全地用 Claude Code」
+   * 的产品，默认放宽权限是反的 —— 用户第一次跑起来就应该看到每一次操作。
+   * 需要顺手的自己去权限菜单里放宽，那是他自己选的。
+   */
+  permission: "manual",
   rhythmGuard: true,
   rhythmThreshold: 12,
   cursorStyle: "bar",
@@ -219,9 +229,14 @@ export default function App() {
   const drawerAccountId = editor?.id ?? null;
   const [createOpen, setCreateOpen] = useState(false);
   /** 二次确认（关会话等不可撤回的操作） */
-  const [confirm, setConfirm] = useState<{ title: string; body: string; okLabel: string; onOk: () => void } | null>(
-    null,
-  );
+  const [confirm, setConfirm] = useState<{
+    title: string;
+    body: string;
+    okLabel: string;
+    /** 拆掉安全模型这类操作必须手动点，不能回车过 */
+    requireManual?: boolean;
+    onOk: () => void;
+  } | null>(null);
   /** 让主界面输入框重新拿焦点的信号 —— 侧栏「新建会话」在主界面上再点一次时用 */
   const [focusSignal, setFocusSignal] = useState(0);
   /** 每个环境的历史会话：undefined = 还没加载 */
@@ -276,6 +291,8 @@ export default function App() {
                 .filter((w) => ids.has(w.accountId))
                 // 老会话：开在家目录、名字还是用户名的，改叫「主目录」
                 .map((w) => (w.cwd === i.home && w.title === prettyName(i.home) ? { ...w, title: tr("主目录", "Home") } : w))
+                // 标一下：这些是磁盘上恢复回来的，启动时要 --resume 而不是拿旧 id 当新会话
+                .map((w) => ({ ...w, restored: true }))
             : [];
         const keptActive = wins.some((w) => w.id === raw.activeWindowId);
         setState(
@@ -288,7 +305,15 @@ export default function App() {
               activeWindowId: raw.restoreSessions !== false && keptActive ? (raw.activeWindowId ?? null) : null,
               activeAccountId: raw.activeAccountId ?? raw.accounts[0]?.id ?? null,
               theme: isTheme(raw.theme) ? raw.theme : "system",
-              view: isView(raw.view) && !(raw.restoreSessions === false && raw.view === "session") ? raw.view : "home",
+              /**
+               * 重启后不自动回到上次的会话页。
+               *
+               * 以前这里原样恢复 view；而会话页一挂载 TerminalView 就 spawnTerm，
+               * 那条路不经过 gateExit —— 于是「重启 → 直接进会话 → claude 已经带着
+               * 当前出口开会话」整个过程一次核对都没做。恢复会话列表可以，
+               * 但落点必须是首页：出口在这儿重新核实，用户自己按进去。
+               */
+              view: isView(raw.view) && raw.view === "session" ? "home" : isView(raw.view) ? raw.view : "home",
             }),
           ),
         );
@@ -334,17 +359,19 @@ export default function App() {
     /**
      * 先问，再发。
      *
-     * 自检会连 api.anthropic.com（真带身份）、cloudflare-dns 和 dns.google，
-     * 留下的 DNS 查询记录本身也是痕迹。这一步比体检更重，更得说清楚。
+     * 这一段以前写的是「会连 api.anthropic.com、cloudflare-dns、dns.google」，
+     * 但 checkup 实际上一条网络请求都没有 —— 它只跑本地的 command -v / 文件检查。
+     * 对着用户虚报联网目标，比不弹窗更糟：它会教人无脑点「允许」。
+     * 现在只说真实会做的事。
      */
     const allow = await askDetect({
-      targets: ["api.anthropic.com", "cloudflare-dns.com", "dns.google", "storage.googleapis.com"],
+      targets: [],
       exposes: tr(
-        "本机出口 IP、DNS 查询记录，以及一条带当前身份的 API 探测请求。",
-        "This Mac's exit IP, DNS query records, and one API probe carrying the current identity.",
+        "只读本机的 PATH、claude 版本、配置目录和登录凭据状态，不往外发任何请求。",
+        "It only reads this Mac's PATH, the claude version, config folders and sign-in state. Nothing is sent out.",
       ),
       why: tr(
-        "自检用来确认 [CC] 装了没有、登录着没有、线路通不通、DNS 有没有泄露。",
+        "自检会确认 [CC] 装了没有、登录着没有、DNS 有没有泄露。",
         "The checkup confirms [CC] is installed and signed in, the route works, and DNS is not leaking.",
       ),
     });
@@ -501,6 +528,26 @@ export default function App() {
         const ids = await window.claudeBuddy.liveTerms();
         if (!alive) return;
         setRunning((prev) => (same(prev, ids) ? prev : new Set(ids)));
+        /**
+         * 顺手把每个会话的最后活动时间写回 state。
+         *
+         * 以前这个值只在新建窗口时写一次，所以侧栏「最近」的顺序永远是开窗顺序，
+         * 右边那个时间也一直停在建窗那一刻 —— 一个跑了一下午的会话不会浮上来，
+         * 反而把刚开的空会话排在它上面。主进程本来就在统计，直接接上就行。
+         */
+        const rows = await window.claudeBuddy.activity();
+        if (!alive) return;
+        const at = new Map(rows.map((r) => [r.id, r.lastActivityAt] as const));
+        setState((s) => {
+          let changed = false;
+          const wins = s.windows.map((w) => {
+            const t = at.get(w.id);
+            if (!t || t <= w.lastActivityAt) return w;
+            changed = true;
+            return { ...w, lastActivityAt: t };
+          });
+          return changed ? { ...s, windows: wins } : s;
+        });
       } catch {
         /* 主进程不可用就保持上一次的值 */
       }
@@ -514,6 +561,42 @@ export default function App() {
       offExit();
     };
   }, []);
+
+  /**
+   * 侧栏用的「每个会话当前上下文占用」。
+   *
+   * ── 为什么单独一个轮询、间隔还更长 ──────────────────
+   * 上面那个 2.5s 的循环只读内存里的时间戳，很便宜。
+   * 这个要碰磁盘（每个会话读文件尾部 256KB），跟它绑在一起会让「同步运行状态」
+   * 从几毫秒变成几十毫秒。8 秒一次足够 —— 上下文是慢慢长的，
+   * 用户盯着侧栏也不会因为晚几秒就误判。
+   *
+   * 只问**还在跑**的会话：进程已经结束的那些，数字不会变了，
+   * 上一次读到的值继续显示就行。
+   */
+  const [ctx, setCtx] = useState<Record<string, { input: number; model: string | null } | null>>({});
+  useEffect(() => {
+    let alive = true;
+    const sync = async () => {
+      // 只拿真的在跑的：state.windows 里可能有一堆早就关掉的
+      const live = stateRef.current.windows.filter((w) => w.runsClaude && w.sessionId && running.has(w.id));
+      if (live.length === 0) return;
+      try {
+        const r = await window.claudeBuddy.usageContexts({
+          items: live.map((w) => ({ windowId: w.id, sessionId: w.sessionId!, accountId: w.accountId })),
+        });
+        if (alive) setCtx((prev) => ({ ...prev, ...r }));
+      } catch {
+        /* 读不到就保持上一次的值，不要把条清空——那会像“突然归零” */
+      }
+    };
+    void sync();
+    const t = setInterval(sync, 8000);
+    return () => {
+      alive = false;
+      clearInterval(t);
+    };
+  }, [running]);
 
   /**
    * 打开环境详情时，把参与对比的两个环境的仓库指纹量出来。
@@ -713,7 +796,8 @@ export default function App() {
       setStats({
         lastHour: mine.lastHour,
         perMinute,
-        medianGap: mine.lastHour > 1 ? mine.sessionSeconds / mine.lastHour : 0,
+        // 主进程算好的真中位数；以前这里是 sessionSeconds / lastHour 平均值
+        medianGap: mine.medianGap,
         sessionTotal: mine.lastHour,
         sessionSeconds: mine.sessionSeconds,
         buckets: mine.buckets,
@@ -736,7 +820,11 @@ export default function App() {
     let alive = true;
     const read = () => {
       void window.claudeBuddy
-        .sessionUsage({ configDir: activeAccount.configDir, cwd: activeWindow.cwd })
+        .sessionUsage({
+          configDir: activeAccount.configDir,
+          cwd: activeWindow.cwd,
+          sessionId: activeWindow.sessionId,
+        })
         .then((u) => {
           if (alive) setUsage(u);
         });
@@ -783,8 +871,20 @@ export default function App() {
     next: () => void;
   } | null>(null);
 
+  /**
+   * TUN 接管闸的弹窗。
+   *
+   * 跟出口不一致是两件不同的事（一个是“走错了出口”、一个是“出口隔离根本不成立”），
+   * 所以分开一个状态，文案才能说到点上。
+   */
+  const [tunGate, setTunGate] = useState<{
+    account: Account;
+    tun: TunProbe;
+    next: () => void;
+  } | null>(null);
+
   // ── 建会话
-  const spawnNow = useCallback((account: Account, cwd: string, runsClaude: boolean, firstPrompt?: string, rawCommand?: string) => {
+  const spawnNow = useCallback((account: Account, cwd: string, runsClaude: boolean, firstPrompt?: string, rawCommand?: string, resumeSessionId?: string) => {
     /**
      * 强制代理的硬闸。
      *
@@ -830,6 +930,12 @@ export default function App() {
       startedAt: Date.now(),
       lastActivityAt: Date.now(),
       permission: stateRef.current.permission,
+      /**
+       * 起 claude 时固定用它做 --session-id，右栏的上下文读数就能精确对上这个窗口。
+       * 恢复历史会话时不另生成：沿用被恢复那个 id，读数才对得上同一份对话。
+       */
+      sessionId: resumeSessionId ?? crypto.randomUUID(),
+      ...(resumeSessionId ? { resumeSessionId } : {}),
       ...(rawCommand ? { rawCommand } : {}),
     };
     if (firstPrompt) setPendingPrompt(win.id, firstPrompt);
@@ -853,6 +959,7 @@ export default function App() {
       activeAccountId: account.id,
       view: "session",
       lastCwd: cwd,
+      lastCwdByAccount: { ...(s.lastCwdByAccount ?? {}), [account.id]: cwd },
     }));
     setShowDiff(false);
     // 进会话先看终端本身，右栏要看再展开
@@ -871,6 +978,42 @@ export default function App() {
    * 没记录过出口的环境不拦：第一次进就是它定基线的那一次。
    */
   const gateExit = useCallback(async (account: Account, run: () => void) => {
+    /**
+     * 先查 TUN —— 纯本地（ifconfig / route / netstat），不发包、无需确认。
+     *
+     * 为什么这件事必须放在会话闸里：多出口隔离靠的是注入 HTTPS_PROXY，
+     * 而 TUN 在网络层接管整机流量，进程级变量直接被绕过 —— 用户以为自己
+     * 给每个环境配了不同出口，实际全走同一条。以前这个结论只在「网络出口」
+     * 页展示一下，开会话时根本不看，于是用户可以带着一个失效的隔离开一整天。
+     */
+    let tun: TunProbe | null = null;
+    try {
+      tun = await window.claudeBuddy.tunProbe();
+    } catch {
+      /* 查不到就不拦，交给下面正常流程 */
+    }
+    /**
+     * 只有「直连」的环境才受 TUN 影响。
+     *
+     * 走本地代理端口的环境（App 托管、或者用户自己配的 127.0.0.1:xxxx）
+     * 连的是回环，TUN 不劫持回环流量 —— 实测过：托管 185.186.60.71、
+     * 直连同一时刻也是 185.186.60.71，但那是外层的节点恰好相同，
+     * 两个通道本身是独立的。
+     *
+     * 以前这里对所有环境都拦，把正常状态报成故障，用户只能每次点
+     * 「仍然进入」。真正的风险只剩一种：**直连**的出口由 TUN 决定，
+     * 所有直连环境共用同一条，用户却以为它们各自独立。
+     *
+     * TUN 下托管实例会双跳（慢），那个由 instances.cjs 绑物理网卡解决，
+     * 属于性能问题，不该拦开会话。
+     */
+    const p = account.proxy;
+    const usesLocalProxy = Boolean(account.exitId) || Boolean(p?.protocol && p.protocol !== "none" && p.host);
+    if (tun?.active && !usesLocalProxy) {
+      setTunGate({ account, tun, next: run });
+      return;
+    }
+
     const expected = account.lastExitIp;
     if (!expected) {
       run();
@@ -947,8 +1090,8 @@ export default function App() {
   }, []);
 
   const spawnWindow = useCallback(
-    (account: Account, cwd: string, runsClaude: boolean, firstPrompt?: string, rawCommand?: string) => {
-      void gateExit(account, () => spawnNow(account, cwd, runsClaude, firstPrompt, rawCommand));
+    (account: Account, cwd: string, runsClaude: boolean, firstPrompt?: string, rawCommand?: string, resumeSessionId?: string) => {
+      void gateExit(account, () => spawnNow(account, cwd, runsClaude, firstPrompt, rawCommand, resumeSessionId));
     },
     [spawnNow, gateExit],
   );
@@ -973,7 +1116,12 @@ export default function App() {
   const pickFolder = useCallback(async (): Promise<string | null> => {
     const picked = await window.claudeBuddy.pickFolder();
     if (!picked) return null;
-    update({ lastCwd: picked });
+    const accId = stateRef.current.activeAccountId;
+    update({
+      lastCwd: picked,
+      // 记到这个号账下：切到别的号时不该沿用这个目录
+      ...(accId ? { lastCwdByAccount: { ...(stateRef.current.lastCwdByAccount ?? {}), [accId]: picked } } : {}),
+    });
     return picked;
   }, [update]);
 
@@ -981,10 +1129,11 @@ export default function App() {
     async (runsClaude = true) => {
       const acc = activeAccount;
       if (!acc) return;
-      const cwd = state.lastCwd ?? (await pickFolder()) ?? home;
+      // 先看这个号自己上次用的目录 —— 多个号的项目夹不一样，拿全局那份会开错地方
+      const cwd = state.lastCwdByAccount?.[acc.id] ?? state.lastCwd ?? (await pickFolder()) ?? home;
       spawnWindow(acc, cwd, runsClaude);
     },
-    [activeAccount, state.lastCwd, pickFolder, home, spawnWindow],
+    [activeAccount, state.lastCwd, state.lastCwdByAccount, pickFolder, home, spawnWindow],
   );
 
   /**
@@ -1001,13 +1150,13 @@ export default function App() {
     async (text: string) => {
       const acc = activeAccount;
       if (!acc) return;
-      const cwd = state.lastCwd ?? (await pickFolder());
+      const cwd = state.lastCwdByAccount?.[acc.id] ?? state.lastCwd ?? (await pickFolder());
       if (!cwd) return;
       // 第一句话作为 Claude Code 的启动参数传进去，不再等几秒后往终端里「打字」——
       // Claude 启动慢一点（比如在自动更新）那句话就丢了或者打进了 shell
       spawnWindow(acc, cwd, true, text);
     },
-    [activeAccount, state.lastCwd, pickFolder, spawnWindow],
+    [activeAccount, state.lastCwd, state.lastCwdByAccount, pickFolder, spawnWindow],
   );
 
   /**
@@ -1234,7 +1383,13 @@ export default function App() {
   const login = useCallback(
     async (id: string, browser?: string) => {
       const acc = stateRef.current.accounts.find((a) => a.id === id);
-      const choice = browser ?? acc?.loginBrowser ?? "system";
+      /**
+       * 没选过就用隐私窗口，不用系统默认浏览器。
+       *
+       * 理由同 defaultBrowser：系统默认浏览器带着用户日常的登录态，
+       * 拿它开 OAuth 等于把日常身份和新环境绑到一起。
+       */
+      const choice = browser ?? acc?.loginBrowser ?? defaultBrowser(await loadBrowsers());
       if (browser && acc && acc.loginBrowser !== browser) {
         setState((s) => ({ ...s, accounts: s.accounts.map((a) => (a.id === id ? { ...a, loginBrowser: browser } : a)) }));
       }
@@ -1594,6 +1749,7 @@ export default function App() {
         open={state.sidebarOpen}
         windows={state.windows}
         running={running}
+        ctx={ctx}
         accounts={state.accounts}
         activeId={state.activeWindowId}
         activeAccount={activeAccount}
@@ -1628,9 +1784,9 @@ export default function App() {
             }}
             onOpen={(id) => update({ activeWindowId: id, view: "session" })}
             onRequestClose={requestCloseWindow}
-            onResume={(id, cwd) => {
+            onResume={(id, cwd, sessionId) => {
               const acc = state.accounts.find((a) => a.id === id);
-              if (acc) spawnWindow(acc, cwd, true);
+              if (acc) spawnWindow(acc, cwd, true, undefined, undefined, sessionId);
             }}
             onNew={goNew}
             onSearch={() => setPalette(true)}
@@ -1654,7 +1810,7 @@ export default function App() {
               m[w.accountId] = (m[w.accountId] ?? 0) + 1;
               return m;
             }, {})}
-            cwd={state.lastCwd}
+            cwd={activeAccount ? state.lastCwdByAccount?.[activeAccount.id] ?? state.lastCwd : state.lastCwd}
             permission={state.permission}
             recent={recent}
             onSelectAccount={(id) => update({ activeAccountId: id })}
@@ -1668,7 +1824,14 @@ export default function App() {
               const cwd = await pickFolder();
               if (cwd) setToast({ title: tr(`已选择 ${prettyName(cwd)}`, `Selected ${prettyName(cwd)}`) });
             }}
-            onSetCwd={(cwd) => update({ lastCwd: cwd })}
+            onSetCwd={(cwd) =>
+              update({
+                lastCwd: cwd,
+                ...(activeAccount
+                  ? { lastCwdByAccount: { ...(state.lastCwdByAccount ?? {}), [activeAccount.id]: cwd } }
+                  : {}),
+              })
+            }
             onEditNetwork={(id) => setEditor({ id, section: "network" })}
             onPickPermission={(el) => setMenu(anchor("permission", el))}
             onStart={(t) => void homeSubmit(t)}
@@ -1702,6 +1865,15 @@ export default function App() {
               onToggleConsole={() => setShowDiff(false)}
               onTogglePanel={() => setInspectorOpen((v) => !v)}
               panelOpen={inspectorOpen}
+              /**
+               * 权限模式传到会话里。
+               *
+               * 以前会话页完全不显示这件事：切了「跳过所有确认」后，界面上
+               * 唯一的痕迹就是菜单里那个小勾，而菜单是关着的 —— 接下来几小时
+               * 里每一条命令都不再问，但屏幕上没有任何东西提醒他。
+               */
+              permission={state.permission}
+              onPickPermission={(el) => setMenu(anchor("permission", el))}
               onRequestClose={requestCloseWindow}
               onRequestCloseOthers={requestCloseOthers}
               onRename={renameWindow}
@@ -1883,7 +2055,9 @@ export default function App() {
                 return n;
               });
             }}
-            onOpenTerminal={() => spawnWindow(drawerAccount, state.lastCwd ?? home, true)}
+            onOpenTerminal={() =>
+              spawnWindow(drawerAccount, state.lastCwdByAccount?.[drawerAccount.id] ?? state.lastCwd ?? home, true)
+            }
             onDiversify={() => diversify(drawerAccount)}
             similar={drawerSimilar}
             sessions={sessionsByAccount[drawerAccount.id]}
@@ -1891,7 +2065,7 @@ export default function App() {
               const list = await window.claudeBuddy.accountSessions(drawerAccount.id);
               setSessionsByAccount((m) => ({ ...m, [drawerAccount.id]: list }));
             }}
-            onOpenSession={(s) => spawnWindow(drawerAccount, s.cwd, true)}
+            onOpenSession={(s) => spawnWindow(drawerAccount, s.cwd, true, undefined, undefined, s.id)}
             onRemove={async (purge) => {
               const acc = drawerAccount;
               setBusy((b) => ({ ...b, [acc.id]: true }));
@@ -1951,6 +2125,18 @@ export default function App() {
               }}
             />
           </>
+        )}
+
+        {view === "usage" && (
+          <UsagePage
+            accounts={state.accounts}
+            activeAccount={activeAccount}
+            onPickAccount={(id) => update({ activeAccountId: id })}
+            onOpenClean={() => {
+              update({ view: "settings" });
+              setSettingsCat("clean");
+            }}
+          />
         )}
 
         {view === "network" && (
@@ -2074,6 +2260,28 @@ export default function App() {
               setMenu(null);
             }}
             onPickPermission={(p: PermissionMode) => {
+              /**
+               * 「跳过所有确认」不跟其它模式平级一键切换。
+               *
+               * 其它四档只是松紧不同，选了随时能改；这一档是把整个确认机制拆掉 ——
+               * Claude 能改任何文件、跑任何命令、读任何凭据，而它想的是“用户既然选了
+               * 就是知道”。菜单就挨着「自动判定」，手一滑就过去了。
+               * 所以先把后果写清楚、焦点放在取消上，让他必须真的点一下。
+               */
+              if (p === "bypassPermissions" && state.permission !== "bypassPermissions") {
+                setMenu(null);
+                setConfirm({
+                  title: tr("关掉所有权限确认？", "Turn off every permission check?"),
+                  body: tr(
+                    "这个会话里 Claude 可以任意改文件、执行命令、读取这个环境目录里的凭据，不再问你一次。它读错一个文件、跑错一条命令，没有东西挡在中间。只在你完全信得过的目录里用。",
+                    "In this session Claude can edit any file, run any command and read credentials in this environment without asking once. If it reads the wrong file or runs the wrong command, nothing stands in the way. Only use it in folders you fully trust.",
+                  ),
+                  okLabel: tr("我明白，关掉确认", "I understand, turn it off"),
+                  requireManual: true,
+                  onOk: () => update({ permission: p }),
+                });
+                return;
+              }
               update({ permission: p });
               setMenu(null);
             }}
@@ -2132,6 +2340,7 @@ export default function App() {
           title={confirm.title}
           body={confirm.body}
           okLabel={confirm.okLabel}
+          requireManual={confirm.requireManual}
           onOk={confirm.onOk}
           onClose={() => setConfirm(null)}
         />
@@ -2220,6 +2429,64 @@ export default function App() {
       )}
 
       {/*
+       * TUN 接管闸。
+       *
+       * 跟出口 IP 不一致是两件不同的事：那个是「走错了出口」，
+       * 这个是「按端口分流根本不成立」—— 所有环境实际上在同一条线上出。
+       * 所以文案必须分开写，否则用户会去修一个根本不对的东西。
+       */}
+      {tunGate && (
+        <Modal onClose={() => setTunGate(null)} className="dlg-sm ipgate" label={tr("TUN 接管了整机流量", "TUN is capturing all traffic")}>
+          {(close) => (
+            <>
+              <div className="dlg-h">
+                <b>{tr("这个环境是直连，出口由 TUN 决定", "This environment is Direct, so TUN decides its exit")}</b>
+              </div>
+              <p className="ipgate-body">
+                {tr(
+                  `${tunGate.tun.iface ?? "utun"} 正在接管整机流量。这个环境没有配出口，走的是本机网络 —— 所有直连的环境会共用同一个 IP，服务端看到的就是它们没分开。`,
+                  `${tunGate.tun.iface ?? "utun"} is capturing all traffic. This environment has no exit configured and uses the Mac's own network — every Direct environment shares one IP, so the server cannot tell them apart.`,
+                )}
+              </p>
+              <p className="ipgate-body">
+                {tr(
+                  "走代理端口的环境不受影响（它们连的是 127.0.0.1 回环，TUN 不劫持回环）。要给这个环境一个独立出口，回上一页给它选一个。",
+                  "Environments with a proxy port are unaffected (they use loopback, which TUN does not hijack). To give this one its own exit, go back and pick one for it.",
+                )}
+              </p>
+              <div className="dlg-acts">
+                <button className="btn ghost" onClick={close}>
+                  {tr("取消", "Cancel")}
+                </button>
+                <button
+                  className="btn danger"
+                  onClick={() => {
+                    const g = tunGate;
+                    const next = g.next;
+                    void window.claudeBuddy.auditAppend({
+                      kind: "force-enter",
+                      accountId: g.account.id,
+                      accountLabel: g.account.label,
+                      expected: g.account.lastExitIp ?? null,
+                      actual: null,
+                      note: tr(
+                        `TUN (${g.tun.iface ?? "utun"}) 接管中，用户选择仍然进入`,
+                        `TUN (${g.tun.iface ?? "utun"}) was active; user chose to enter anyway`,
+                      ),
+                    });
+                    close();
+                    setTimeout(next, 170);
+                  }}
+                >
+                  {tr("仍然进入", "Enter anyway")}
+                </button>
+              </div>
+            </>
+          )}
+        </Modal>
+      )}
+
+      {/*
        * 检测确认闸门。挂在最外层、只在需要时自己渲染。
        *
        * 它不在某个页面里，是因为检测可能从任何地方发起：环境详情、
@@ -2273,7 +2540,10 @@ function isView(v: unknown): v is View {
     v === "sessions" ||
     v === "session" ||
     v === "accounts" ||
-    v === "settings"
+    v === "network" ||
+    v === "settings" ||
+    v === "clean" ||
+    v === "usage"
   );
 }
 
@@ -2287,9 +2557,16 @@ function normalizeAccount(a: Partial<Account>): Account {
     label: a.label ?? base.label,
     configDir: a.configDir ?? base.configDir,
     proxy: a.proxy ?? { protocol: "none", host: "", port: 0 },
+    /**
+     * 老状态文件没有这个字段时补成 true —— 跟 defaultAccount 的安全默认一致。
+     *
+     * 不能只靠 defaultAccount：normalizeAccount 会用旧数据的展开覆盖它，
+     * 而旧数据里这个字段是 undefined。
+     */
+    enforceProxy: a.enforceProxy ?? true,
     identity: a.identity ?? { userID: null, machineID: null, rotateOnNextLaunch: false },
     auth: a.auth ?? "unknown",
-    maxPermission: a.maxPermission ?? "acceptEdits",
+    maxPermission: a.maxPermission ?? "manual",
     createdAt: a.createdAt ?? Date.now(),
     lastUsedAt: a.lastUsedAt ?? Date.now(),
   };

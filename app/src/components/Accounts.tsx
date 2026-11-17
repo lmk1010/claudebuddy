@@ -891,7 +891,63 @@ export function EnvModal({
                     </Row>
                   </div>
 
-                  {similar && (
+                  {/*
+                    文件身份。
+                    环境变量能清掉的东西上面几张卡已经管完了，但 git 作者名、
+                    shell 历史、云 CLI 凭据都躺在文件里 —— 那是清 env 清不掉的，
+                    而且是最难抹的痕迹（commit 作者永久留在仓库历史里）。
+                    这一块只让用户填 git 身份，其余的重定向是自动的。
+                  */}
+                  <div className="em-sub">
+                    <span>{tr("文件身份", "File-level identity")}</span>
+                  </div>
+                  <div className="em-card">
+                    <Row
+                      title={tr("git 作者名", "Git author name")}
+                      desc={tr("留空则用这个环境自己的 git 配置", "Empty = use this environment's own git config")}
+                    >
+                      <input
+                        className="em-in"
+                        placeholder={tr("例如 备用号 A", "e.g. Backup A")}
+                        value={account.gitName ?? ""}
+                        onChange={(e) => onPatch({ gitName: e.target.value.trim() || undefined })}
+                      />
+                    </Row>
+                    <Row title={tr("git 邮箱", "Git email")} desc="user.email">
+                      <input
+                        className="em-in"
+                        placeholder={tr("例如 a@example.com", "e.g. a@example.com")}
+                        value={account.gitEmail ?? ""}
+                        onChange={(e) => onPatch({ gitEmail: e.target.value.trim() || undefined })}
+                      />
+                    </Row>
+                    <Row
+                      title={tr("自动隔离的", "Isolated automatically")}
+                      desc={tr(
+                        "git config · shell 历史 · aws · gh · docker · npm · kube",
+                        "git config · shell history · aws · gh · docker · npm · kube",
+                      )}
+                      tip={
+                        <Help title={tr("这些是被隔离了？", "Isolated how?")}>
+                          <p>
+                            {tr(
+                              "它们都存在文件里，清环境变量清不掉。每个环境现在有自己的目录，互不共享。",
+                              "They live in files, which clearing env vars cannot fix. Each environment now has its own directory.",
+                            )}
+                          </p>
+                          <p>
+                            {tr(
+                              "SSH 刻意不转发系统 agent：环境里用 git@ 会连不上，这是有意的 —— 不让它借用你已经解锁的主密钥。",
+                              "SSH deliberately does not forward the system agent: git@ will fail inside an environment. That is intentional — it must not borrow your unlocked main key.",
+                            )}
+                          </p>
+                        </Help>
+                      }
+                    >
+                      <span className="em-static">{tr("已开启", "On")}</span>
+                    </Row>
+                  </div>
+                    {similar && (
                     <div className="sim">
                       <div className="sim-head">
                         <span>{tr(`与「${similar.otherLabel}」的对比`, `Compared with “${similar.otherLabel}”`)}</span>
@@ -1385,6 +1441,13 @@ function NetworkSection({
         onRename={onRenameExit}
         onDelete={onDeleteExit}
         onMeasure={onMeasureExit}
+        /**
+         * 直连测到的 IP 写回环境自己。
+         *
+         * 直连没有出口 id，所以不能走 onMeasureExit —— 那是写 exits 的。
+         * 直连的出口是「这台电脑当前的网络」，属于环境属性。
+         */
+        onMeasureDirect={(ip) => onPatch({ lastExitIp: ip ?? undefined, lastExitCheckedAt: Date.now() })}
         onRepaired={onRepairExit}
         onSwapNode={onSwapNode}
         onOpenShell={onOpenShell}

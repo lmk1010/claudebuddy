@@ -45,16 +45,20 @@ export default function DetectGate() {
 
           <p className="dgate-why">{ask.why}</p>
 
-          <div className="dgate-sec">
-            <span>{tr("会连这些站点", "It contacts")}</span>
-            <div className="dgate-targets">
-              {ask.targets.map((t) => (
-                <code key={t} className="mono">
-                  {t}
-                </code>
-              ))}
+          {/* 不联网的确认（比如本地自检）没有站点可列 —— 空着一个标题
+              会让人以为漏了内容，干脆整块不渲染 */}
+          {ask.targets.length > 0 && (
+            <div className="dgate-sec">
+              <span>{tr("会连这些站点", "It contacts")}</span>
+              <div className="dgate-targets">
+                {ask.targets.map((t) => (
+                  <code key={t} className="mono">
+                    {t}
+                  </code>
+                ))}
+              </div>
             </div>
-          </div>
+          )}
 
           <div className="dgate-sec">
             <span>{tr("会暴露", "It reveals")}</span>

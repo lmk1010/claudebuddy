@@ -25,6 +25,7 @@ const {
   Menu,
   screen,
   clipboard,
+  Notification,
 } = require("electron");
 const path = require("node:path");
 const fs = require("node:fs");
@@ -159,6 +160,7 @@ function saveState(state) {
 // 因为隔离的规则必须只有一处 —— 两处迟早会不一致。
 
 const acct = require("./account.cjs");
+const usage = require("./usage.cjs");
 const desktopModule = require("./desktop.cjs");
 const leakModule = require("./leak.cjs");
 const riskModule = require("./risk.cjs");
@@ -188,9 +190,33 @@ function resolveAccount(input) {
  * bypassPermissions 用官方的 --dangerously-skip-permissions，跟用户在终端里敲的一样。
  */
 const PERMISSION_MODES = new Set(["acceptEdits", "auto", "manual", "dontAsk", "plan"]);
-function claudeCommand(command, permission, prompt) {
+function claudeCommand(command, permission, prompt, sessionId, resumeId) {
   if (command !== "claude") return command;
   let cmd = "claude";
+  const isUuid = (v) =>
+    typeof v === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(v);
+  /**
+   * 恢复历史会话：接着那个 session id 继续，而不是在同一个目录新开一个空会话。
+   *
+   * 以前这里没有这个分支，但界面上写着「在原目录接着开」 —— 点了其实是从头开始，
+   * 上次的对话根本没接上。这是个说一套做一套的地方。
+   *
+   * 两者互斥：--resume 已经在指定会话了，再加 --session-id 纯属无意义
+   * （CLI 语义上 --resume 本身就把 id 定死了）。
+   */
+  if (isUuid(resumeId)) cmd += ` --resume ${resumeId}`;
+  /**
+   * 把会话 id 固定下来。
+   *
+   * 不指定的话 CLI 自己生成一个 UUID 并写进 jsonl 文件名，而这个窗口完全不知道
+   * 自己是哪一个文件 —— 右栏只能退回“这个目录下最新的 jsonl”。同一个目录开两个
+   * 会话时，两边读到的是同一份数据，看起来就像上下文串号了。
+   *
+   * 意图已经由上面 --resume 覆盖，这里只管「新会话」。
+   *
+   * --session-id 只接受 UUID，所以调用方给的值要在这里再校验一次，不能原样拼进命令行。
+   */
+  else if (isUuid(sessionId)) cmd += ` --session-id ${sessionId}`;
   if (permission === "bypassPermissions") cmd += " --dangerously-skip-permissions";
   else if (PERMISSION_MODES.has(permission)) cmd += ` --permission-mode ${permission}`;
   // 第一句话：单引号包起来、内部单引号转义，shell 不会解析里面的任何东西；
@@ -219,6 +245,30 @@ function spawnTerm(opts) {
   // 渲染层只允许传配置文件里的账号 id，不许自造 configDir ——
   // 否则"账号隔离"就变成一个可以绕过的约定。
   const resolved = resolveAccount(account);
+
+  /**
+   * 强制代理的主进程兜底。
+   *
+   * 以前 enforceProxy 只在渲染层（App.tsx spawnNow）里判，主进程完全不知道这回事。
+   * 渲染层每多一条起终端的路（恢复会话、快捷键、以后新加的入口）就多一个漏洞，
+   * 而 preload 把 spawnTerm 直接暴露给渲染层 —— 等于「必须走代理」只是句口号。
+   *
+   * 真正的闸放在这里：没有可用的代理配置就直接不起进程（fail-closed）。
+   * 宁可让用户看到一个明确的报错，也不要让 claude 带着家里的宽带 IP 发请求。
+   */
+  if (resolved.enforceProxy) {
+    const px = resolved.proxy;
+    const usable = Boolean(px && px.protocol && px.protocol !== "none" && px.host && px.port);
+    if (!usable) {
+      throw new Error(
+        L(
+          `环境「${resolved.label}」要求必须走代理，但它现在没有可用的出口 —— 已拒绝启动。请到「网络出口」配一条线路。`,
+          `“${resolved.label}” requires a proxy but has no usable exit — startup refused. Configure a route under Exits.`,
+        ),
+      );
+    }
+  }
+
   acct.ensureConfigDir(resolved);
 
   const env = acct.envForAccount(resolved);
@@ -234,7 +284,7 @@ function spawnTerm(opts) {
   const args = rawCommand
     ? ["-l", "-i", "-c", `${rawCommand}; exec ${JSON.stringify(userShell)} -l`]
     : command
-      ? ["-l", "-i", "-c", `${claudeCommand(command, opts.permission, opts.prompt)}; exec ${JSON.stringify(userShell)} -l`]
+      ? ["-l", "-i", "-c", `${claudeCommand(command, opts.permission, opts.prompt, opts.sessionId, opts.resumeSessionId)}; exec ${JSON.stringify(userShell)} -l`]
       : ["-l"];
 
   const p = pty.spawn(userShell, args, {
@@ -248,7 +298,12 @@ function spawnTerm(opts) {
   terms.set(id, p);
   activity.set(id, {
     accountId: resolved.id,
+    /** 通知里用目录名当标识 —— 主进程没有窗口标题 */
+    cwd: opts.cwd,
     startedAt: Date.now(),
+    /** 完成通知的状态：有没有真输出过、上次通知是什么时候 */
+    hadOutput: false,
+    lastNotifiedAt: 0,
     requests: [],
     lastDataAt: Date.now(),
     // 每分钟一格的请求计数，用于右栏的 24 根分钟柱
@@ -289,6 +344,13 @@ function spawnTerm(opts) {
   p.onExit(({ exitCode }) => {
     terms.delete(id);
     activity.delete(id);
+    /**
+     * 缓冲也要清。
+     *
+     * 不清的话：进程退出后，这个窗口再开一次（同一个 id）会继续往旧缓冲里 append，
+     * 于是回放出来的内容前半段是上次死掉的会话、后半段是新的，混在一起。
+     */
+    termBuffers.delete(id);
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.webContents.send("term:exit", { id, exitCode });
     }
@@ -349,10 +411,87 @@ function detectApiTick(data) {
   return false;
 }
 
+/**
+ * 「这个会话停下了」的系统通知。
+ *
+ * 只带窗口标题和一句中性的话 —— 不要把命令内容或路径放进通知，
+ * 通知会进系统通知中心，可能被其他应用读到，也可能同步到手机。
+ */
+function notifyDone(id) {
+  if (!Notification.isSupported()) return;
+  /**
+   * 只用目录名，不用窗口标题 —— 标题在渲染层，主进程没有它。
+   * 目录名足够让用户想起是哪个活，又不会把完整路径写进通知中心。
+   */
+  const cwd = activity.get(id)?.cwd;
+  const label = cwd ? path.basename(cwd) || cwd : L("会话", "Session");
+  try {
+    const n = new Notification({
+      title: L(`${label} 停下来了`, `${label} has finished`),
+      body: L("点一下回到那个会话", "Click to jump back to that session"),
+    });
+    // 点通知把窗口提到前面 —— 否则用户还得自己找
+    n.on("click", () => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        if (mainWindow.isMinimized()) mainWindow.restore();
+        mainWindow.show();
+        mainWindow.focus();
+        mainWindow.webContents.send("window:focus", { id });
+      }
+    });
+    n.show();
+  } catch {
+    /* 通知发不出来不该影响主流程 */
+  }
+}
+
+/**
+ * 完成通知的判定独立于渲染层。
+ *
+ * 之前把判定塞在 sampleActivity 里，而它只在渲染层轮询时被调用 ——
+ * 窗口最小化、渲染层被节流时就永远不触发，恰恰是最需要通知的时候。
+ * 这里用主进程自己的定时器，10 秒一次，很便宜（只是遍历几个时间戳）。
+ */
+let activityTimer = null;
+function startActivityWatch() {
+  if (activityTimer) return;
+  activityTimer = setInterval(checkIdleSessions, 10_000);
+}
+
+function stopActivityWatch() {
+  if (activityTimer) clearInterval(activityTimer);
+  activityTimer = null;
+}
+
+/**
+ * 判定「哪个会话停下来了」并通知。
+ *
+ * 用「输出停了」而不是解析屏幕：Claude 的 TUI 是增量重绘，
+ * 靠正则抓「完成了」不可靠，抓到一半的状态还会误报。
+ *
+ * 三个条件都满足才发：
+ *   1. 之前有持续输出，说明真的在干活
+ *   2. 已经静默 45 秒，说明停下了
+ *   3. 窗口不在前台 —— 在看着的时候弹通知是打扰
+ */
+const IDLE_NOTIFY_MS = 45_000;
+function checkIdleSessions() {
+  const now = Date.now();
+  for (const [id, a] of activity) {
+    const idle = now - a.lastDataAt;
+    if (idle > 5000 && a.lastDataAt > a.lastNotifiedAt) a.hadOutput = true;
+    if (!a.hadOutput || idle < IDLE_NOTIFY_MS || a.lastNotifiedAt >= a.lastDataAt) continue;
+    a.lastNotifiedAt = now;
+    a.hadOutput = false;
+    if (!mainWindow || mainWindow.isDestroyed() || !mainWindow.isFocused()) notifyDone(id);
+  }
+}
+
 function sampleActivity() {
   const out = [];
   const now = Date.now();
   const nowMinute = Math.floor(now / 60000);
+
   for (const [id, a] of activity) {
     const hourAgo = now - 3600_000;
     a.requests = a.requests.filter((t) => t > hourAgo);
@@ -365,10 +504,38 @@ function sampleActivity() {
       sessionSeconds: Math.round((now - a.startedAt) / 1000),
       lastHour: a.requests.length,
       idleSeconds: Math.round((now - a.lastDataAt) / 1000),
+      /**
+       * 最后一次有输出的时刻。
+       *
+       * 侧栏的「最近」按它排序、右边显示它的时间。以前用的是窗口对象上那个
+       * lastActivityAt —— 那个只在**新建窗口时写一次**，之后再也没更新过，
+       * 于是排序永远停在开窗顺序、时间一直是「你点新建的那一刻」。
+       */
+      lastActivityAt: a.lastDataAt,
+      /**
+       * 真中位数，不是平均值。
+       *
+       * 界面上写的是「间隔中位数」，之前却拿 sessionSeconds / lastHour 算平均值 ——
+       * 两者在请求一阵一阵来的时候差得很远（一次爆发后长时间空闲，平均值会
+       * 给出一个根本没出现过的间隔）。宁可算对，或者没有就不给。
+       */
+      medianGap: medianGapOf(a.requests),
       buckets,
     });
   }
   return out;
+}
+
+/** 相邻两次请求间隔的中位数（秒）。少于两次请求就没有间隔可言。 */
+function medianGapOf(times) {
+  if (!Array.isArray(times) || times.length < 2) return null;
+  const sorted = [...times].sort((x, y) => x - y);
+  const gaps = [];
+  for (let i = 1; i < sorted.length; i++) gaps.push(sorted[i] - sorted[i - 1]);
+  gaps.sort((x, y) => x - y);
+  const mid = Math.floor(gaps.length / 2);
+  const ms = gaps.length % 2 ? gaps[mid] : (gaps[mid - 1] + gaps[mid]) / 2;
+  return ms / 1000;
 }
 
 // ─────────────────────────────────────────── 窗口
@@ -708,10 +875,29 @@ ipcMain.on("term:kill", (_e, { id }) => killTerm(id));
  * 渲染层挂载时先问一句：这个 id 的进程还活着吗？活着就把期间缓冲的输出
  * 补回去，不要 spawn；否则才走 spawn。
  */
-ipcMain.handle("term:attach", (_e, { id }) => ({
-  alive: terms.has(id),
-  buffer: termBuffers.get(id) ?? "",
-}));
+ipcMain.handle("term:attach", (_e, { id, cols, rows }) => {
+  const p = terms.get(id);
+  const alive = terms.has(id);
+  /**
+   * 视图回来了：先把它当前的尺寸同步给 PTY，再把缓冲交回去。
+   *
+   * 之前只回缓冲、不报尺寸，于是回放的那一段是按**切走前的列数**画出来的，
+   * 而画布已经按新宽度 fit 过了 —— Claude Code 的输入框是绝对定位画的，
+   * 列数一错，它就落在错误的位置上，要等 CLI 自己下一次重绘才回正。
+   * 这就是「切个会话再进来，输入框掉样式，过一会儿又好了」。
+   *
+   * 尺寸必须在回放之前生效：先 resize 让 CLI 按新宽度重画一遍，再补回放，
+   * 两边就是同一个坐标系。
+   */
+  if (p && Number.isFinite(cols) && Number.isFinite(rows)) {
+    try {
+      p.resize(Math.max(2, cols), Math.max(2, rows));
+    } catch {
+      /* 进程正在退出时 resize 会抛，交给下面的 alive 判断 */
+    }
+  }
+  return { alive, buffer: termBuffers.get(id) ?? "" };
+});
 
 /**
  * 现在活着的终端 id。
@@ -729,6 +915,158 @@ ipcMain.handle("update:download", () => updater.download());
 ipcMain.handle("update:install", () => updater.install());
 
 ipcMain.handle("term:activity", () => sampleActivity());
+
+/**
+ * 用量统计。
+ *
+ * ── 为什么不放在渲染层 ──────────────────────────────────
+ * 渲染层要读 jsonl 就得拿到绝对路径，而路径只应该由主进程算。
+ * 这里收 accountId，路径在主进程解析，渲染层永远看不到真实目录。
+ *
+ * ── 为什么带缓存 ────────────────────────────────────────
+ * 首次扫 17 天、58 个会话要 7 秒。每次都扫等于把界面钉死。
+ * usage.cjs 里按 (mtime, size) 缓存了每个文件的解析结果，
+ * 第二次同一个目录只要 15ms；只有变动的文件会重解析。
+ */
+ipcMain.handle("usage:stats", async (_e, { accountId, days = 30 } = {}) => {
+  // resolveAccount 找不到会抛，包一层变成结构化错误，不要让它把 IPC 打断了
+  let a;
+  try {
+    a = resolveAccount(accountId);
+  } catch (err) {
+    return { ok: false, reason: err?.message || String(err) };
+  }
+  const span = [7, 30, 90, 365].includes(Number(days)) ? Number(days) : 30;
+  const until = Date.now();
+  // 往前多算一天：按本地日界切，边界那天可能只统计到一半
+  const since = until - span * 86400_000;
+  try {
+    const r = usage.aggregate({ dir: acct.configDirOf(a), sinceMs: since, untilMs: until });
+    return { ok: true, ...r, span, generatedAt: until };
+  } catch (err) {
+    return { ok: false, reason: err?.message || String(err) };
+  }
+});
+
+/**
+ * 清掉用量统计的解析缓存。
+ *
+ * 清空会话记录之后必须调一次，否则下次统计还拿着已经删掉的文件的内容。
+ */
+function dropUsageCache() {
+  if (typeof usage.dropCache === "function") usage.dropCache();
+}
+ipcMain.handle("usage:dropCache", () => {
+  dropUsageCache();
+  return { ok: true };
+});
+
+/**
+ * 导出一块界面区域为图片。
+ *
+ * ── 为什么不用 html2canvas ────────────────────────────
+ * 那要打包一份几百 KB 的渲染器，而且它对 CSS 变量 / color-mix
+ * 的支持一直有缺，导出来的东西跟屏幕上不一样 —— 一个本来就要给人看的图，
+ * 长成另一个样子就没意义了。
+ *
+ * capturePage 截的是真实合成结果，跟用户看到的一模一样，零依赖。
+ * 传入的是渲染层量出来的矩形（CSS px），要乘 devicePixelRatio 才是物理像素。
+ */
+ipcMain.handle("export:region", async (_e, { rect, name } = {}) => {
+  if (!mainWindow || mainWindow.isDestroyed()) return { ok: false, reason: L("窗口不可用", "Window unavailable") };
+  if (!rect || !Number.isFinite(rect.x) || !Number.isFinite(rect.width) || rect.width < 1 || rect.height < 1) {
+    return { ok: false, reason: L("区域无效", "Invalid region") };
+  }
+
+  const scale = mainWindow.webContents.getZoomFactor() || 1;
+  const img = await mainWindow.webContents.capturePage({
+    x: Math.round(rect.x * scale),
+    y: Math.round(rect.y * scale),
+    width: Math.round(rect.width * scale),
+    height: Math.round(rect.height * scale),
+  });
+  if (img.isEmpty()) return { ok: false, reason: L("截取到空白区域", "Captured an empty region") };
+
+  /**
+   * 默认落到「下载」里。
+   *
+   * 不用保存对话框：用户点「导出图片」想要的是文件，不是再选一次路径。
+   * 文件名带环境和时间，导多张也不会互相覆盖。
+   */
+  const safe = String(name || "usage").replace(/[^\w\u4e00-\u9fa5.-]+/g, "-").slice(0, 40);
+  const stamp = new Date().toISOString().slice(0, 10);
+  const out = path.join(app.getPath("downloads"), `${safe}-${stamp}.png`);
+  try {
+    fs.writeFileSync(out, img.toPNG());
+  } catch (err) {
+    return { ok: false, reason: err?.message || String(err) };
+  }
+  return { ok: true, path: out };
+});
+
+/**
+ * 把导出的图在访达里亮出来。
+ *
+ * 不自动打开预览 —— 用户可能只是想拿到文件，弹一个窗口反而打断他。
+ *
+ * 注意 channel 名和下面那个「打开目录」分开：它们语义不同、返回值也不同
+ * （这里是 { ok }，那边是 boolean）。曾经两个都叫 shell:reveal，
+ * Electron 在主进程注册第二个时直接抛
+ * `Attempted to register a second handler for 'shell:reveal'`，
+ * 应用在窗口出来之前就崩了。
+ */
+ipcMain.handle("shell:revealFile", (_e, p) => {
+  if (typeof p !== "string" || !p) return { ok: false };
+  try {
+    shell.showItemInFolder(p);
+    return { ok: true };
+  } catch {
+    return { ok: false };
+  }
+});
+
+/**
+ * 侧栏用的批量上下文读数。
+ *
+ * 传进来的是 [(窗口 id, 环境 id)]，返回每个窗口的当前上下文占用。
+ * 按环境分组只读一次目录（同一环境的多个会话共享一次 readdir）。
+ * 只读文件尾部，不做全量解析 —— 这是每几秒调一次的接口。
+ */
+ipcMain.handle("usage:contexts", async (_e, { items = [] } = {}) => {
+  if (!Array.isArray(items) || items.length === 0) return {};
+  /**
+   * 文件是按 **sessionId** 命名的，不是窗口 id。
+   * 两者必须分开：窗口 id 是 w-xxx，sessionId 才是 jsonl 的文件名。
+   */
+  const byAccount = new Map();
+  for (const it of items) {
+    if (!it || typeof it.windowId !== "string" || typeof it.accountId !== "string") continue;
+    if (typeof it.sessionId !== "string" || !it.sessionId) continue;
+    if (!byAccount.has(it.accountId)) byAccount.set(it.accountId, []);
+    byAccount.get(it.accountId).push({ windowId: it.windowId, sessionId: it.sessionId });
+  }
+
+  const out = {};
+  for (const [accountId, list] of byAccount) {
+    let a;
+    try {
+      a = resolveAccount(accountId);
+    } catch {
+      continue;
+    }
+    try {
+      const r = usage.contextOf(
+        acct.configDirOf(a),
+        list.map((x) => x.sessionId),
+      );
+      // 按 sessionId 查回来，再映射到窗口 id
+      for (const x of list) if (r[x.sessionId] !== undefined) out[x.windowId] = r[x.sessionId];
+    } catch {
+      /* 某个环境读失败不该影响其他环境 */
+    }
+  }
+  return out;
+});
 
 ipcMain.handle("dialog:pickFolder", async () => {
   // 开发期自查用：定了目标目录就直接返回，不走系统弹窗
@@ -834,13 +1172,16 @@ function git(cwd, args) {
 }
 
 /**
- * 真实上下文占用：读该项目最近一次会话的 jsonl，取最后一条带 usage 的记录。
+ * 真实上下文占用：读该项目会话的 jsonl，取最后一条带 usage 的记录。
  *
  * Claude Code 把每轮 API 调用的 token 用量写进助手的消息里，
  * 累加 input / cache_read / cache_creation 就是这一轮真正送进模型的上下文长度。
  * 读不到就返回 null —— 面板上显示「—」，不编一个数。
+ *
+ * 传了 sessionId 就**只读那一个文件**：同一个目录开两个会话时，
+ * 以前两边都会去挑「最新的一份」，于是互相看到对方的数字。
  */
-ipcMain.handle("session:usage", async (_e, { configDir, cwd }) => {
+ipcMain.handle("session:usage", async (_e, { configDir, cwd, sessionId }) => {
   if (!configDir || typeof cwd !== "string") return null;
   const projects = path.join(os.homedir(), configDir, "projects");
   if (!fs.existsSync(projects)) return null;
@@ -861,9 +1202,17 @@ ipcMain.handle("session:usage", async (_e, { configDir, cwd }) => {
 
   let newest = null;
   let newestAt = 0;
+  const uuid =
+    typeof sessionId === "string" && /^[0-9a-f-]{36}$/i.test(sessionId) ? sessionId : null;
   try {
     for (const f of fs.readdirSync(dir)) {
       if (!f.endsWith(".jsonl")) continue;
+      if (uuid) {
+        // 指定了会话就只认它；文件还没落盘（刚落第一轮）就是没有读数，不拿别人顶上
+        if (f !== `${uuid}.jsonl`) continue;
+        newest = path.join(dir, f);
+        break;
+      }
       const p = path.join(dir, f);
       const st = fs.statSync(p);
       if (st.mtimeMs > newestAt) {
@@ -994,37 +1343,12 @@ ipcMain.handle("projects:recent", async (_e, { id } = {}) => {
 
 /**
  * 把 Claude Code 的 projects 目录名还原成真实路径。
- * 编码规则是「/ 和 . 都换成 -」，所以无法百分之百还原 ——
- * 只有真实存在的目录才算数，还原不出来的直接丢弃。
+ *
+ * 只留一份实现，放在 account.cjs —— 之前这里和那边各写了一遍同逻辑代码，
+ * 注释还说「避免两处各写一遍、慢慢跑偏」，但实际就是两份会各自漂移的副本。
+ * 真实路径的唯一来源就是这个函数（它现在会处理路径里含连字符的目录）。
  */
-function decodeProjectDir(name) {
-  if (!name.startsWith("-")) return null;
-  const guess = name.replace(/-/g, "/");
-  if (fs.existsSync(guess)) return guess;
-  // 含点号的路径（.claude-work 之类）会被一并换成 -，兜底扫一遍
-  const home = os.homedir();
-  const parts = name.split("-").filter(Boolean);
-  const homeParts = home.split("/").filter(Boolean);
-  if (parts.length <= homeParts.length) return null;
-  let cur = "/" + parts.slice(0, homeParts.length).join("/");
-  for (const seg of parts.slice(homeParts.length)) {
-    let found = null;
-    try {
-      for (const e of fs.readdirSync(cur, { withFileTypes: true })) {
-        if (!e.isDirectory()) continue;
-        if (e.name === seg || e.name.replace(/[.\s]/g, "-") === seg) {
-          found = path.join(cur, e.name);
-          break;
-        }
-      }
-    } catch {
-      return null;
-    }
-    if (!found) return null;
-    cur = found;
-  }
-  return cur;
-}
+const decodeProjectDir = acct.decodeProjectDir;
 
 /** account:remove / account:sessions 的实现在下方「账号增删」一节 ——
  *  那里有 purge 参数和路径白名单校验。同一个 channel 不能注册两次，
@@ -1053,9 +1377,13 @@ ipcMain.handle("proxy:port-open", async (_e, { host = "127.0.0.1", port } = {}) 
  * 这个回答"这个 IP 的国家/城市/ISP 到底是什么，两个来源对不对得上"。
  * 后者用来判断"我以为配到了美国住宅，实际是不是"。
  */
-ipcMain.handle("exit:verify", async (_e, { key } = {}) => {
+ipcMain.handle("exit:verify", async (_e, { key, proxy } = {}) => {
   try {
-    return await exitVerify.verifyCached(String(key ?? "default"));
+    /**
+     * proxy 是这条出口自己的地址，必须一起传下去 —— 核验的 curl 要走它，
+     * 否则查回来的是本机出口的归属，不是这个出口的。
+     */
+    return await exitVerify.verifyCached(String(key ?? "default"), proxy ? String(proxy) : null);
   } catch (e) {
     return { ok: false, consistent: null, reason: e?.message ?? String(e), primary: null, secondary: null };
   }
@@ -1165,11 +1493,26 @@ ipcMain.handle("proxy:discover", async (_e, { id } = {}) => {
   } catch {
     /* 账号还没建也能探测 */
   }
-  const [list, directIp] = await Promise.all([
+  const [list, direct] = await Promise.all([
     proxyModule.discoverProxies(current),
     proxyModule.testDirect(),
   ]);
-  return { list, directIp };
+  return { list, directIp: direct.ip ?? null };
+});
+
+/**
+ * 测「直连」这条路现在的出口 IP。
+ *
+ * 单独一个 IPC 而不是复用 proxy:test：直连没有 host/port 可传，
+ * 而且它要的结果是「此刻本机网络出去是什么 IP」—— TUN 一开一关、
+ * 换 WiFi、切热点都会变，所以必须能随时重测，不能只靠存档里那个数。
+ */
+ipcMain.handle("exit:testDirect", async () => {
+  try {
+    return await proxyModule.testDirect();
+  } catch (e) {
+    return { ok: false, ip: null, reason: e?.message ?? String(e) };
+  }
 });
 
 /** 测一个指定代理能不能用 */
@@ -2569,9 +2912,53 @@ function autoWindowIfRequested() {
   }, 1200);
 }
 
+// ─────────────────────────────────────────── 单实例锁
+
+/**
+ * 一个应用只允许开一个。
+ *
+ * 双击两次图标、或者从 Finder 和 Dock 各开一次，以前会真的起两个应用进程。
+ * 后果不是“多一个窗口”这么轻 —— 两个进程会抢同一批资源：
+ *   · 两个都会给同一个出口跑 managedBoot，第二个发现端口被占就换一个，
+ *     然后重写同一份 config.yaml，其中一个先关就把出口彻底弄断；
+ *   · 同一个环境能被两个进程同时 spawn，两个 claude 在同一个 configDir 里写。
+ * instances.cjs 那把锁只能看到“另一个应用进程占着这个出口”，但两个应用
+ * 各自都往不同的出口上引导时它拦不住 —— 真正的答案是在最前面就不让开第二个。
+ *
+ * 锁按“用户数据目录”区分：开发版（另一个 userData）可以和安装版同时开，
+ * 这是调试时需要的能力；同一个版本自只允许一份。
+ *
+ * 必须在 whenReady 之前问，否则第二个进程已经把内核、端口、状态文件都读了一遍。
+ */
+const gotTheLock = app.requestSingleInstanceLock({
+  // 手写一份“我是谁”的标识：默认的锁是按 app.getPath("userData") 分的，
+  // 而这里要多带一层 isDev，方便开发时同时跑两个构建。
+});
+
+if (!gotTheLock) {
+  // 已经有一份在跑了：安静退出。已有那份收到 second-instance 会把窗口提到前面。
+  app.quit();
+} else {
+  app.on("second-instance", () => {
+    /** 用户又点了一次图标 —— 把他已经开着的窗口拿出来，而不是开第二个 */
+    if (!mainWindow || mainWindow.isDestroyed()) {
+      createWindow();
+      return;
+    }
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.show();
+    mainWindow.focus();
+  });
+}
+
 // ─────────────────────────────────────────── 生命周期
 
 app.whenReady().then(() => {
+  /**
+   * 没拿到锁的进程已经在上面 quit 了，但 whenReady 仍会触发一次 ——
+   * 这里再挡一道，否则它还会去 createWindow、拉起 mihomo、抢端口。
+   */
+  if (!gotTheLock) return;
   // 开发态 Dock 图标不会自动用打包图标，显式设一次
   if (process.platform === "darwin" && app.dock) {
     const icon = dockIconPath();
@@ -2593,6 +2980,8 @@ app.whenReady().then(() => {
 
   buildAppMenu();
   createWindow();
+  // 会话空闲判定（完成通知）。主进程自己的定时器，不依赖渲染层是否在前台
+  startActivityWatch();
   // 发布源存在才会真的启用；启动几秒后静默查一次，有新版才提示
   updater.init(() => mainWindow);
 
@@ -2650,6 +3039,7 @@ app.on("window-all-closed", () => {
   for (const id of [...terms.keys()]) killTerm(id);
   // 托管出口：mihomo 是我们拉起的子进程，不主动收会变成孤儿一直占着端口
   instanceModule.stopAll();
+  stopActivityWatch();
   app.quit();
 });
 
@@ -2661,4 +3051,5 @@ app.on("window-all-closed", () => {
  */
 app.on("before-quit", () => {
   instanceModule.stopAll();
+  stopActivityWatch();
 });

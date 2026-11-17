@@ -210,6 +210,66 @@ function envForAccount(account, { includeProxy = true } = {}) {
   env.TZ = t.tz || systemTz();
 
   env.CLAUDE_BUDDY = "1";
+
+  /**
+   * ── 文件层面的身份隔离 ──────────────────────────────
+   *
+   * 上面清的都是环境变量。但 git 作者名、shell 命令历史、云 CLI 凭据
+   * 都存在**文件**里，清 env 清不掉 —— 两个号会共用同一份：
+   *
+   *   · git：A 号提交的 commit，作者和 B 号完全相同，而且永久留在历史里
+   *   · shell：A 号敲过的命令全部出现在 B 号的 .zsh_history
+   *   · aws/gh/docker/npm：同一个 token、同一把密钥
+   *
+   * 全部重定向到每个环境自己的目录，不动用户真实的 ~/.gitconfig 和 ~/.zsh_history。
+   * 目录在第一次开终端时按需创建（存在性由下面 mkdir 保证）。
+   *
+   * 刻意**不重定向 HOME**：那会连带打坏 claude 二进制查找、node_modules、
+   * ~/.claude 本身，风险远大于收益。
+   */
+  const ownDir = configDirOf(account);
+  /**
+   * 这里**不创建任何目录**。
+   *
+   * 算一次环境变量不该在磁盘上留下东西 —— 之前在这里 mkdir，只是在渲染层算了一次
+   * env，就在用户真实的 ~/.claude 里长出了 git/ gh/ docker/ 空目录。
+   * 目录由 ensureConfigDir（开终端 / 建环境时）统一负责。
+   */
+
+  /** git：每个环境一份 config，绝不读写用户的 ~/.gitconfig */
+  const gitDir = path.join(ownDir, "git");
+  env.GIT_CONFIG_GLOBAL = path.join(gitDir, "config");
+  env.GIT_CONFIG_SYSTEM = "/dev/null";
+  // 提交时用哪个身份由环境自己决定；没配就不设，git 会用自己的默认值并在 git config 里缺失时提示
+  if (account.gitName) env.GIT_AUTHOR_NAME = account.gitName;
+  if (account.gitEmail) env.GIT_AUTHOR_EMAIL = account.gitEmail;
+
+  /** shell 历史：每个环境一条，互不串 */
+  env.HISTFILE = path.join(ownDir, "shell-history");
+  /** zsh 读不到 HISTFILE 时还会退回 ~/.zsh_history，显式关掉共享历史 */
+  env.SAVEHIST = "20000";
+  env.HISTSIZE = "20000";
+
+  /** 云 CLI / 包管理器的凭据文件 */
+  env.AWS_SHARED_CREDENTIALS_FILE = path.join(ownDir, "aws", "credentials");
+  env.AWS_CONFIG_FILE = path.join(ownDir, "aws", "config");
+  env.GH_CONFIG_DIR = path.join(ownDir, "gh");
+  env.DOCKER_CONFIG = path.join(ownDir, "docker");
+  env.NPM_CONFIG_USERCONFIG = path.join(ownDir, "npmrc");
+  env.KUBECONFIG = path.join(ownDir, "kube", "config");
+
+  /**
+   * SSH 单独说明。
+   *
+   * 不把 SSH_AUTH_SOCK 指到别处 —— 那会让环境里的 git@ 直接连不上，
+   * 用户会以为是网络问题。这里选择**显式不提供**：清掉 agent 变量，
+   * 于是 ssh 只能走它自己的 key 文件，不会借用宿主已经解锁的私钥。
+   *
+   * GIT_SSH_COMMAND 加 -o IdentitiesOnly=yes 做第二道：
+   * 即使 ~/.ssh/config 里配了别的 IdentityFile，也不会被 agent 顶上。
+   */
+  delete env.SSH_AUTH_SOCK;
+  env.GIT_SSH_COMMAND = "ssh -o IdentitiesOnly=yes -o BatchMode=yes";
   /**
    * 关掉非必要流量。
    *
@@ -919,34 +979,64 @@ function clearTraces(account, keys, { includeCredentials = false } = {}) {
  * 这份实现放在 account.cjs，main.cjs 也 require 它，
  * 避免两处各写一遍、慢慢跑偏。
  */
+/**
+ * 把 Claude Code 的 projects 目录名还原成真实路径。
+ *
+ * 编码规则是「/ 和 . 都换成 -」，而路径本身也可能含连字符（neox-shell、my-app），
+ * 所以单纯 replace(/-/g,"/") 是错的 —— 它把 neox-shell 拆成 neox/shell，
+ * 猜出来的路径不存在，整个项目的历史会话、上下文用量就全部读不到。
+ *
+ * 正确做法是**逐段还原**：从根开始一段段往下试，每段可能是多词连字符名
+ * （.claude-work、neox-shell）也可能只是普通目录，用 realpath 兜住 /private 前缀。
+ */
 function decodeProjectDir(name) {
   if (!name.startsWith("-")) return null;
-  const guess = name.replace(/-/g, "/");
-  if (fs.existsSync(guess)) return guess;
 
-  const home = os.homedir();
-  const parts = name.split("-").filter(Boolean);
-  const homeParts = home.split("/").filter(Boolean);
-  if (parts.length <= homeParts.length) return null;
+  /** 目录名编码后是否等于这一段（. 和空格也会被换成 -） */
+  const encodesTo = (real, seg) => real.replace(/[.\s]/g, "-") === seg;
 
-  let cur = "/" + parts.slice(0, homeParts.length).join("/");
-  for (const seg of parts.slice(homeParts.length)) {
-    let found = null;
+  /**
+   * 从 dir 出发，吃掉 segs 里的全部段，返回唯一解或 null。
+   *
+   * 用回溯而不是贪心：贪心会把 "-Users-liumingkang-AI-MK-neox-shell" 里
+   * 最长的 "neox-shell" 拼成 neox-shell，但也会在 "my-app-2" 这种名字上
+   * 先把 my-app 定死、剩下 "2" 找不到 —— 回溯才能试出 my-app-2。
+   */
+  const walk = (dir, segs, depth) => {
+    if (segs.length === 0) return dir;
+    if (depth > 24) return null;
+
+    let entries;
     try {
-      for (const e of fs.readdirSync(cur, { withFileTypes: true })) {
-        if (!e.isDirectory()) continue;
-        if (e.name === seg || e.name.replace(/[.\s]/g, "-") === seg) {
-          found = path.join(cur, e.name);
-          break;
-        }
-      }
+      entries = fs.readdirSync(dir, { withFileTypes: true });
     } catch {
       return null;
     }
-    if (!found) return null;
-    cur = found;
+
+    // 长的优先：neox-shell 比 neox 更可能是真实目录名
+    for (let len = segs.length; len >= 1; len--) {
+      const want = segs.slice(0, len).join("-");
+      const hit = entries.find((e) => e.isDirectory() && (e.name === want || encodesTo(e.name, want)));
+      if (!hit) continue;
+      const rest = walk(path.join(dir, hit.name), segs.slice(len), depth + 1);
+      if (rest) return rest;
+    }
+    return null;
+  };
+
+  const segs = name.split("-").filter(Boolean);
+  const root = path.parse(os.homedir()).root || "/";
+  const hit = walk(root, segs, 0);
+  if (hit) return hit;
+
+  // 最后再试一次朴素猜测（老路径、无歧义的情况最快）
+  const guess = name.replace(/-/g, "/");
+  try {
+    if (fs.existsSync(guess)) return fs.realpathSync(guess);
+  } catch {
+    /* 忽略 */
   }
-  return cur;
+  return null;
 }
 
 /**

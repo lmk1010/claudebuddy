@@ -14,6 +14,7 @@ import {
 } from "../lib/model";
 import type { SessionUsage } from "../lib/bridge";
 import { tr } from "../lib/i18n";
+import { CONTEXT_WINDOW, contextPct, fmtTokens } from "../lib/context";
 import {
   IconClose,
   IconCode,
@@ -136,6 +137,15 @@ export default function Inspector({
             <>
               {tr("本轮", "This turn")} <b>{fmtTokens(usage.input)}</b> / 1M tokens
               {usage.model ? ` · ${shortModel(usage.model)}` : ""}
+              {/* 这个数字只说明「送进去多少」，窗口还剩多少要看下面这句 —— 两者不是一回事 */}
+              <span className="in-cap-sub">
+                {usage.input >= CONTEXT_WINDOW
+                  ? tr("已超过标称窗口，下一轮会被压缩", "Past the nominal window — next turn will compact")
+                  : tr(
+                      `还可以再用约 ${fmtTokens(CONTEXT_WINDOW - usage.input)}`,
+                      `About ${fmtTokens(CONTEXT_WINDOW - usage.input)} left`,
+                    )}
+              </span>
             </>
           ) : (
             <>{tr("还没有读到用量记录（这个会话还没产生 API 调用）", "No usage data yet (this session hasn't made any API calls)")}</>
@@ -282,18 +292,8 @@ export function InspectorEmpty() {
 
 /**
  * 上下文占用：真实 token 数来自会话 jsonl，窗口取 1M。
- * 426k 这种数字按 200k 折算会显示成 100%，那是假读数。
+ * 口径统一在 lib/context.ts —— 侧栏用的是同一份，不能各算各的。
  */
-const CONTEXT_WINDOW = 1_000_000;
-
-function contextPct(tokens: number): number {
-  return Math.min(100, Math.max(1, Math.round((tokens / CONTEXT_WINDOW) * 100)));
-}
-
-function fmtTokens(n: number): string {
-  if (n < 1000) return String(n);
-  return `${(n / 1000).toFixed(1)}k`;
-}
 
 /** claude-opus-4-6-20260101 → opus 4.6 */
 function shortModel(m: string): string {

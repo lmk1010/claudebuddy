@@ -106,6 +106,14 @@ export function ConfirmDialog({
   body,
   okLabel,
   danger = true,
+  /**
+   * 危险到不该被一键确认的操作。
+   *
+   * 默认：确定按钮自动获得焦点，回车就确认。对“关个会话”这种操作是对的 ——
+   * 快就行。但对“关掉所有权限确认”这种会把安全模型拆掉的事，回车就生效
+   * 意味着一个手滑就能关掉。这类操作必须手动点，焦点放在取消上。
+   */
+  requireManual = false,
   onOk,
   onClose,
 }: {
@@ -113,21 +121,29 @@ export function ConfirmDialog({
   body: ReactNode;
   okLabel: string;
   danger?: boolean;
+  requireManual?: boolean;
   onOk: () => void;
   onClose: () => void;
 }) {
   const okRef = useRef<HTMLButtonElement>(null);
+  const cancelRef = useRef<HTMLButtonElement>(null);
   useEffect(() => {
-    okRef.current?.focus();
-  }, []);
+    // 需要手动确认时，焦点在“取消”上 —— 回车应该是安全的那个动作
+    (requireManual ? cancelRef : okRef).current?.focus();
+  }, [requireManual]);
   return (
-    <Modal onClose={onClose} className="confirm" label={title} onEnter={() => okRef.current?.click()}>
+    <Modal
+      onClose={onClose}
+      className="confirm"
+      label={title}
+      onEnter={requireManual ? undefined : () => okRef.current?.click()}
+    >
       {(close) => (
         <>
           <b>{title}</b>
           <p>{body}</p>
           <div className="confirm-acts">
-            <button className="btn ghost" onClick={close}>
+            <button ref={cancelRef} className="btn ghost" onClick={close}>
               {tr("取消", "Cancel")}
             </button>
             <button

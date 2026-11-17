@@ -12,8 +12,25 @@ export function loadBrowsers(): Promise<BrowserOption[]> {
   return cached;
 }
 
+/**
+ * 没选过浏览器时用哪个。
+ *
+ * 以前这里是 "system" —— 系统默认浏览器。但它带着用户日常在用的登录态
+ * （Gmail、Claude 网页版、各种账号），拿它去开 OAuth，等于把“这个人平时的
+ * 身份”和“这个新环境”亲手绑到一起。多环境隔离的工作在点登录这一下就白做了。
+ *
+ * 现在默认取列表里的第一项，而 list() 已经把隐私窗口排在了最前面 ——
+ * 推荐顺序只在一个地方定义，前端不自己硬编一个 id。
+ */
+export function defaultBrowser(list: BrowserOption[]): string {
+  return list.find((b) => b.private)?.id ?? list[0]?.id ?? "copy";
+}
+
 export function browserLabel(list: BrowserOption[], id: string | undefined): string {
-  return list.find((b) => b.id === (id ?? "system"))?.label ?? tr("系统默认浏览器", "System default browser");
+  return (
+    list.find((b) => b.id === (id ?? defaultBrowser(list)))?.label ??
+    tr("复制登录链接", "Copy sign-in link")
+  );
 }
 
 /**
@@ -44,7 +61,7 @@ export default function LoginButton({
     void loadBrowsers().then(setList);
   }, []);
 
-  const cur = account.loginBrowser ?? "system";
+  const cur = account.loginBrowser ?? defaultBrowser(list);
   const curLabel = browserLabel(list, cur);
 
   const openMenu = (el: HTMLElement) => {

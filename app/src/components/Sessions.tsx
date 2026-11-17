@@ -28,8 +28,8 @@ interface Props {
   onLoadHistory: (accountId: string) => void;
   onOpen: (id: string) => void;
   onRequestClose: (id: string) => void;
-  /** 在某个环境、某个目录里接着开 */
-  onResume: (accountId: string, cwd: string) => void;
+  /** 在某个环境、某个目录里接着开上一个会话（带 session id，走 --resume） */
+  onResume: (accountId: string, cwd: string, sessionId?: string) => void;
   onNew: () => void;
   onSearch: () => void;
   onRename: (id: string, title: string) => void;
@@ -78,7 +78,7 @@ export default function Sessions(p: Props) {
     ];
   };
   const histMenu = (a: Account, s: SessionSummary): MenuItem[] => [
-    { label: tr("在原目录接着开", "Resume in original folder"), icon: <IconTerminal size={14} />, hint: "↵", run: () => p.onResume(a.id, s.cwd) },
+    { label: tr("在原目录接着开", "Resume in original folder"), icon: <IconTerminal size={14} />, hint: "↵", run: () => p.onResume(a.id, s.cwd, s.id) },
     "sep",
     { label: tr("复制目录路径", "Copy folder path"), icon: <IconCopy size={14} />, run: () => p.onCopy(s.cwd) },
     { label: tr("在访达中打开", "Reveal in Finder"), icon: <IconFolder size={14} />, run: () => p.onReveal(s.cwd) },
@@ -295,10 +295,10 @@ export default function Sessions(p: Props) {
                           className="sv-row"
                           role="button"
                           tabIndex={0}
-                          onClick={() => p.onResume(a.id, s.cwd)}
+                          onClick={() => p.onResume(a.id, s.cwd, s.id)}
                           onContextMenu={(e) => menu.open(e, histMenu(a, s), s.title)}
                           onKeyDown={(e) => {
-                            if (e.key === "Enter") p.onResume(a.id, s.cwd);
+                            if (e.key === "Enter") p.onResume(a.id, s.cwd, s.id);
                           }}
                           title={`${s.cwd}\n${tr("点一下在原目录里接着开", "Click to resume in the original folder")}`}
                         >

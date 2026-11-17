@@ -16,12 +16,24 @@ contextBridge.exposeInMainWorld("claudeBuddy", {
   loadState: () => ipcRenderer.invoke("state:load"),
   saveState: (state) => ipcRenderer.invoke("state:save", state),
 
+  /* ── 用量统计 ── */
+  /** 按环境统计本地 jsonl 的用量。只读本地文件，不联网 */
+  usageStats: (opts) => ipcRenderer.invoke("usage:stats", opts),
+  /** 删掉会话记录之后清一次解析缓存，否则下次统计还拿着旧内容 */
+  usageDropCache: () => ipcRenderer.invoke("usage:dropCache"),
+  /** 侧栏用：批量读每个会话当前的上下文占用（只读文件尾部） */
+  usageContexts: (opts) => ipcRenderer.invoke("usage:contexts", opts),
+  /** 把一块界面区域导成 PNG（落在「下载」目录） */
+  exportRegion: (opts) => ipcRenderer.invoke("export:region", opts),
+  /** 在访达里亮出刚导出的文件 */
+  revealFile: (p) => ipcRenderer.invoke("shell:revealFile", p),
+
   /* ── 终端 ── */
   spawnTerm: (opts) => ipcRenderer.invoke("term:spawn", opts),
   writeTerm: (id, data) => ipcRenderer.send("term:write", { id, data }),
   resizeTerm: (id, cols, rows) => ipcRenderer.send("term:resize", { id, cols, rows }),
   killTerm: (id) => ipcRenderer.send("term:kill", { id }),
-  attachTerm: (id) => ipcRenderer.invoke("term:attach", { id }),
+  attachTerm: (id, cols, rows) => ipcRenderer.invoke("term:attach", { id, cols, rows }),
   liveTerms: () => ipcRenderer.invoke("term:live"),
   onTermData: (cb) => {
     const h = (_e, p) => cb(p);
@@ -42,7 +54,9 @@ contextBridge.exposeInMainWorld("claudeBuddy", {
   proxyNodes: () => ipcRenderer.invoke("proxy:nodes"),
   tunProbe: () => ipcRenderer.invoke("tun:probe"),
   portOpen: (p) => ipcRenderer.invoke("proxy:port-open", p),
-  exitVerify: (key) => ipcRenderer.invoke("exit:verify", { key }),
+  exitVerify: (key, proxy) => ipcRenderer.invoke("exit:verify", { key, proxy }),
+  /** 测直连这条路此刻的出口 —— 没有 host/port，单独一个入口 */
+  exitTestDirect: () => ipcRenderer.invoke("exit:testDirect"),
   auditAppend: (entry) => ipcRenderer.invoke("audit:append", entry),
   auditList: (limit) => ipcRenderer.invoke("audit:list", { limit }),
   proxyTest: (proxy) => ipcRenderer.invoke("proxy:test", proxy),

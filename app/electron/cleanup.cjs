@@ -521,4 +521,6 @@ function purge({ accountIds = [], services = [], allowMainKeychain = false, allo
   };
 }
 
-module.exports = { survey, purge, keychainServiceFor, listKeychainServices, TRASH_ROOT };
+// 只导出真正被调用的两个。keychainServiceFor / listKeychainServices / TRASH_ROOT
+// 以前也导出了，但没人引用 —— 导出的符号会被当成「已上线能力」读，留着是噪音。
+module.exports = { survey, purge };

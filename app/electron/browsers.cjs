@@ -43,11 +43,33 @@ function chromiumProfiles(b) {
 }
 
 /**
- * 全部可选项。分组：推荐（系统默认）→ 各浏览器的用户资料 → 隐私窗口 → 兜底（复制链接）。
+ * 默认的登录浏览器。
+ *
+ * 不能用“系统默认浏览器”。
+ *
+ * 那是拿用户日常在用的那个窗口去开 OAuth：里面躺着 Gmail、Claude 网页版、
+ * 各种已经登着的账号。一次授权就把“这个人平时的身份”和“这个刚建出来的环境”
+ * 绑到一起 —— 服务端看到的不是新机器，是一个老用户又开了一个号。
+ * 多环境隔离花的那一大堆功夫，在点“登录”这一下就被抹平了。
+ *
+ * 首选隐私窗口（不带任何已登录账号），没有就退到“复制链接”让用户自己选。
+ */
+function defaultLoginBrowser() {
+  // 任选一条可用的隐私窗口即可 —— 不需要挑牌子，只要不带已有登录态
+  for (const b of CHROMIUM) {
+    if (appInstalled(b.app)) return `${b.key}:private`;
+  }
+  if (appInstalled("Firefox")) return "firefox:private";
+  // 一个 Chromium 系都没有：让用户自己粘到他认为干净的地方
+  return "copy";
+}
+
+/**
+ * 全部可选项。分组：隐私窗口（推荐）→ 系统默认 → 各浏览器的用户资料 → 兜底（复制链接）。
  * @returns {{ id: string, label: string, sub: string, group: string, private?: boolean }[]}
  */
 function list() {
-  const out = [{ id: "system", label: L("系统默认浏览器", "System default browser"), sub: "", group: "default" }];
+  const out = [{ id: "system", label: L("系统默认浏览器", "System default browser"), sub: L("带着你平时登录的账号，不推荐", "Carries your usual signed-in accounts, not recommended"), group: "default" }];
   const privs = [];
   for (const b of CHROMIUM) {
     if (!appInstalled(b.app)) continue;
@@ -67,6 +89,18 @@ function list() {
   if (fs.existsSync("/Applications/Safari.app")) out.push({ id: "safari", label: "Safari", sub: "", group: "browser" });
   out.push(...privs);
   out.push({ id: "copy", label: L("复制登录链接", "Copy sign-in link"), sub: L("自己粘到任意浏览器", "Paste it into any browser yourself"), group: "copy" });
+  /**
+   * 隐私窗口提到数组最前面。
+   *
+   * 这个顺序就是推荐顺序：第一项是它，就是让用户默认看到“干净的那个”。
+   * 系统默认浏览器排在它后面，并且明说了它带着已有账号。
+   */
+  const privStart = out.findIndex((x) => x.group === "private");
+  if (privStart > 0) {
+    const privs2 = out.filter((x) => x.group === "private");
+    const rest = out.filter((x) => x.group !== "private");
+    return [...privs2, ...rest];
+  }
   return out;
 }
 
@@ -108,4 +142,4 @@ function ensureHook(userData) {
   return p;
 }
 
-module.exports = { list, open, ensureHook };
+module.exports = { list, open, ensureHook, defaultLoginBrowser };
