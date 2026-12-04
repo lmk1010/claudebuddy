@@ -127,7 +127,7 @@ ClaudeBuddy 把这些收进一个窗口，一个账号一个环境。
 
 **下载**
 
-从 [Releases](https://github.com/lmk1010/claudebuddy/releases) 下载最新的 `.dmg`。
+打开 [Releases](https://github.com/lmk1010/claudebuddy/releases)，选择最新版本发布说明中的 Apple Silicon 安装包。下载 DMG 后打开磁盘映像，将应用拖入「应用程序」。下载 ZIP 后先解压，再将 `ClaudeBuddy.app` 拖入「应用程序」。
 
 已安装的客户端可以在「设置 → 更新」点「检查更新」。客户端通过 [应用更新清单](https://dl.mkstore.life/claudebuddy/latest-mac.yml) 获取版本，用同一版本的 ZIP 安装更新。
 
