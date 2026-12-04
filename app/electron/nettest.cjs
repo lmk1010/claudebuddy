@@ -1,16 +1,8 @@
-/**
- * 网络测试 —— 给 Claude Code 用的专业版连通测试。
- *
- * 跟「出口体检」不同，这里不看 IP 干不干净，看的是「线路本身」：
- *   1. 每个 Claude 相关域名分阶段计时：DNS → TCP → TLS → 首字节 → 总计，连测 N 次算均值 / 抖动 / 失败率
- *   2. DNS：系统解析结果 vs DoH（Cloudflare）结果，看有没有被污染、是不是代理软件的 fake-ip
- *   3. 本机网络形态：系统代理、进程里的代理环境变量、TUN 模式迹象、IPv6 是否可用
- *   4. 两种出口：本机直连出口、所选环境（走它的代理）的出口
- *
- * 所有数字都来自 curl 的 -w 计时和真实请求，不估算、不编。
- */
+// Network probes use only the selected route. An explicit Direct run provides a comparison.
 const { execFile } = require("node:child_process");
 const dns = require("node:dns");
+const { isIP } = require("node:net");
+const { connectionArgs } = require("./network.cjs");
 const { L } = require("./i18n.cjs");
 
 /** 要测的目标：Claude Code 实际会连的域名 */
@@ -24,11 +16,8 @@ const TARGETS = [
 
 const FMT = "%{time_namelookup} %{time_connect} %{time_appconnect} %{time_starttransfer} %{time_total} %{http_code} %{remote_ip} %{ssl_verify_result} %{http_version}";
 
-function curlTime(url, proxy, timeout = 10) {
-  const args = ["-sS", "-o", "/dev/null", "--max-time", String(timeout), "-w", FMT];
-  if (proxy) args.push("-x", proxy);
-  else args.push("--noproxy", "*");
-  args.push(url);
+function curlTime(url, proxy, timeout = 6) {
+  const args = [...connectionArgs(proxy), "-sS", "-o", "/dev/null", "--max-time", String(timeout), "-w", FMT, url];
   return new Promise((resolve) => {
     execFile("curl", args, { timeout: (timeout + 2) * 1000 }, (err, out, stderr) => {
       const p = String(out || "").trim().split(" ");
@@ -109,10 +98,7 @@ async function dohResolve(host, proxy) {
     `https://cloudflare-dns.com/dns-query?name=${host}&type=A`,
   ];
   for (const url of servers) {
-    const args = ["-sS", "--max-time", "6", "-H", "accept: application/dns-json"];
-    if (proxy) args.push("-x", proxy);
-    else args.push("--noproxy", "*");
-    args.push(url);
+    const args = [...connectionArgs(proxy), "-fsS", "--max-time", "6", "-H", "accept: application/dns-json", url];
     const r = await new Promise((resolve) => {
       execFile("curl", args, { timeout: 8000 }, (err, out) => {
         try {
@@ -152,14 +138,14 @@ function systemProxy() {
   });
 }
 
-function exitIp(proxy, v6 = false) {
-  const args = ["-sS", "--max-time", "6"];
-  if (v6) args.push("-6");
-  if (proxy) args.push("-x", proxy);
-  else args.push("--noproxy", "*");
-  args.push(v6 ? "https://api64.ipify.org" : "https://api.ipify.org");
+function exitIp(proxy, family) {
+  const url = family === 6 ? "https://api6.ipify.org" : "https://api.ipify.org";
+  const args = [...connectionArgs(proxy), "-fsS", "--max-time", "6", url];
   return new Promise((resolve) => {
-    execFile("curl", args, { timeout: 8000 }, (err, out) => resolve(err ? null : String(out).trim() || null));
+    execFile("curl", args, { timeout: 8000 }, (err, out) => {
+      const ip = String(out).trim();
+      resolve(!err && isIP(ip) === family ? ip : null);
+    });
   });
 }
 
@@ -169,10 +155,10 @@ function exitIp(proxy, v6 = false) {
  */
 async function run(route) {
   const proxy = route.proxy || null;
-  const rounds = route.rounds || 4;
+  const rounds = [2, 4, 8].includes(route.rounds) ? route.rounds : 2;
   const started = Date.now();
 
-  const [targets, sysProxy, exitDirect, exitRoute, v6, dnsRows] = await Promise.all([
+  const [targets, sysProxy, ipv4, ipv6, dnsRows] = await Promise.all([
     // 目标之间也串行，理由同上
     (async () => {
       const out = [];
@@ -180,12 +166,11 @@ async function run(route) {
       return out;
     })(),
     systemProxy(),
-    exitIp(null),
-    proxy ? exitIp(proxy) : Promise.resolve(null),
-    exitIp(null, true),
+    exitIp(proxy, 4),
+    exitIp(proxy, 6),
     Promise.all(
       TARGETS.slice(0, 3).map(async (t) => {
-        const [sys, doh] = await Promise.all([sysResolve(t.host), dohResolve(t.host, proxy)]);
+        const [sys, doh] = await Promise.all([proxy ? [] : sysResolve(t.host), dohResolve(t.host, proxy)]);
         const fake = sys.some(isFakeIp);
         const bogus = sys.some(isBogus);
         const d = doh?.ips ?? null;
@@ -199,10 +184,6 @@ async function run(route) {
     ),
   ]);
 
-  const procProxy = ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"]
-    .filter((k) => process.env[k])
-    .map((k) => ({ key: k, value: process.env[k] }));
-
   // TUN 迹象：直连模式下，到海外服务器的 TCP 握手 < 3ms，物理上不可能 —— 说明被本机虚拟网卡接管了
   const api = targets[0];
   const tunLikely = !proxy && api.okCount > 0 && api.connectAt - api.dns < 3;
@@ -212,18 +193,16 @@ async function run(route) {
     ok: true,
     at: Date.now(),
     tookMs: Date.now() - started,
-    route: { label: route.label, proxy },
+    route: { label: route.label, proxy: proxy ? new URL(proxy).host : null },
     rounds,
     targets,
     dns: dnsRows,
     local: {
       systemProxy: sysProxy,
-      processProxy: procProxy,
       tunLikely,
       fakeIp,
-      ipv6: v6,
     },
-    exits: { direct: exitDirect, route: exitRoute },
+    exits: { ipv4, ipv6 },
   };
 }
 

@@ -13,6 +13,7 @@
 const { execFile } = require("node:child_process");
 const net = require("node:net");
 const { L } = require("./i18n.cjs");
+const { connectionArgs, proxyUrl } = require("./network.cjs");
 
 /** 常见代理端口 + 它们通常是哪种协议 */
 const COMMON = [
@@ -112,14 +113,12 @@ function portOpen(host, port, timeoutMs = 1200) {
 
 function testProxy(proxy, timeoutMs = 8000) {
   return new Promise((resolve) => {
-    const url =
-      proxy.protocol === "socks5"
-        ? `socks5://${proxy.host}:${proxy.port}`
-        : `http://${proxy.host}:${proxy.port}`;
+    const url = proxyUrl(proxy);
+    if (!url) return resolve({ ok: false, reason: L("代理地址无效", "Invalid proxy address") });
 
     execFile(
       "curl",
-      ["-sS", "--max-time", String(Math.ceil(timeoutMs / 1000)), "-x", url, "https://api.ipify.org?format=json"],
+      [...connectionArgs(url), "-fsS", "--max-time", String(Math.ceil(timeoutMs / 1000)), "https://api.ipify.org?format=json"],
       { timeout: timeoutMs + 2000 },
       async (err, stdout) => {
         if (err) {
@@ -186,8 +185,9 @@ async function discoverProxies(current) {
   // 4. 并发实测，只留通的
   const tested = await Promise.all(
     candidates.map(async (c) => {
-      const r = await testProxy({ host: c.host, port: c.port, protocol: c.protocol });
-      return { ...c, ok: r.ok, ip: r.ip ?? null, reason: r.reason ?? null };
+      const r = await testProxy(c);
+      const { host, port, protocol, label, from } = c;
+      return { host, port, protocol, label, from, ok: r.ok, ip: r.ip ?? null, reason: r.reason ?? null };
     }),
   );
 
@@ -215,9 +215,8 @@ function testDirect(timeoutMs = 8000) {
     execFile(
       "curl",
       [
-        "-sS",
-        "--noproxy",
-        "*",
+        ...connectionArgs(null),
+        "-fsS",
         "--max-time",
         String(Math.ceil(timeoutMs / 1000)),
         "https://api.ipify.org?format=json",

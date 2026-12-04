@@ -506,6 +506,7 @@ export function EnvModal({
   onLogout,
   onRotate,
   onCheckExit,
+  onOpenNetworkTest,
   onLoadTraces,
   onLoadKeychain,
   onOpenTerminal,
@@ -546,6 +547,7 @@ export function EnvModal({
   onRotate: () => void;
   /** 出口重新测一次 —— 健康页上的“测一下”直接用，不用你再去网络页点 */
   onCheckExit: () => void;
+  onOpenNetworkTest: () => void;
   /** 全部环境：算“出口/设备码跟谁撞了”要用 */
   peers: Account[];
   desktop: DesktopProbe | null;
@@ -724,6 +726,7 @@ export function EnvModal({
                   onLogin={onLogin}
                   onRotate={onRotate}
                   onCheckExit={onCheckExit}
+                  onOpenNetworkTest={onOpenNetworkTest}
                   onLoadTraces={onLoadTraces}
                   onClearTraces={onClearTraces}
                 />

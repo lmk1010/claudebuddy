@@ -1,10 +1,11 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { WebLinksAddon } from "@xterm/addon-web-links";
+import type { ApprovedSessionRoute } from "../lib/bridge";
 import type { ShellWindow } from "../lib/model";
 import { resolveTermTheme } from "../lib/termThemes";
-import { takePendingPrompt } from "../lib/pendingPrompt";
+import { clearPendingClone, clearPendingPrompt, getPendingClone, getPendingPrompt } from "../lib/pendingPrompt";
 import { LineBuffer, scanInput, type GuardHit } from "../lib/guard";
 import { tr } from "../lib/i18n";
 
@@ -14,7 +15,7 @@ import { tr } from "../lib/i18n";
  * 每个窗口**独立一个 xterm 实例 + 独立一个 PTY**，不是标签页共用。
  * 窗口 A 的进程死了不影响窗口 B，各自的滚动缓冲、环境变量、工作目录都是分开的。
  *
- * 为了不让切窗口丢状态，所有实例都常驻 DOM，非激活的用 visibility 隐藏。
+ * 已启动的实例留在 DOM 中，非激活的用 visibility 隐藏。
  *
  * 而且切到别的页面时（环境/网络/首页），本组件会被卸载 —— 那时**不杀进程**，
  * 只断开视图；进程的生命周期跟着标签页走，回来时用 term:attach 接回去，
@@ -38,6 +39,13 @@ interface Props {
   themeId?: string;
   lineHeight?: number;
   padding?: string;
+  onCloneComplete: (id: string) => void;
+  getApprovedRoute: (id: string) => ApprovedSessionRoute | undefined;
+  onLaunchAttemptEnd: (id: string) => void;
+  onRetryRequested: (id: string, run: () => void) => void;
+  onEditNetwork: () => void;
+  onOpenShell: () => void;
+  onGoHome: () => void;
   /**
    * 用户真的回车提交了一行时回调（含行内容）。
    *
@@ -59,11 +67,23 @@ export default function TerminalView({
   themeId = "auto",
   lineHeight = 1.2,
   padding,
+  onCloneComplete,
+  getApprovedRoute,
+  onLaunchAttemptEnd,
+  onRetryRequested,
+  onEditNetwork,
+  onOpenShell,
+  onGoHome,
   onInputSubmit,
 }: Props) {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const termRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
+  const activeRef = useRef(active);
+  activeRef.current = active;
+  const [attempt, setAttempt] = useState(0);
+  const [launchError, setLaunchError] = useState<{ message: string; missingFolder?: boolean } | null>(null);
+  const [phase, setPhase] = useState<"starting" | "ready" | "exited">("starting");
 
   // 挂载：建 xterm、接数据流、起 PTY。只跑一次。
   useEffect(() => {
@@ -78,6 +98,7 @@ export default function TerminalView({
       cursorBlink,
       cursorStyle,
       allowProposedApi: true,
+      disableStdin: true,
       scrollback: 10000,
       macOptionIsMeta: true,
       theme: resolveTermTheme(themeId),
@@ -94,6 +115,7 @@ export default function TerminalView({
     // StrictMode 会挂载→卸载→再挂载：dispose 之后 rAF / ResizeObserver
     // 的回调还可能跑进来，那时 xterm 内部的 renderService 已经没了。
     let disposed = false;
+    let exited = false;
     /** 实时数据放行了没有 —— 见 offData 里那段说明 */
     let live = false;
     const pending: string[] = [];
@@ -113,8 +135,7 @@ export default function TerminalView({
     /**
      * 按键流：原样交给 PTY，同时旁听一份用来拼「用户刚打的那一行」。
      *
-     * 旁听很重要 —— 扫描结果只拿去提示，不参与写入。
-     * writeTerm 里不能有任何条件分支，否则用户会遇到「我明明敲了字却没反应」。
+     * 扫描结果只作提示。xterm 在 PTY 就绪之前会显示启动状态并暂停终端输入。
      */
     const lines = new LineBuffer();
     const sub = term.onData((data) => {
@@ -144,6 +165,9 @@ export default function TerminalView({
     })();
     const offExit = window.claudeBuddy.onTermExit((p) => {
       if (p.id !== win.id) return;
+      exited = true;
+      term.options.disableStdin = true;
+      setPhase("exited");
       term.write(`\r\n\x1b[38;5;244m[${tr(`进程已退出，代码 ${p.exitCode}`, `Process exited, code ${p.exitCode}`)}]\x1b[0m\r\n`);
     });
 
@@ -170,7 +194,7 @@ export default function TerminalView({
        *
        * 终端进程的生命周期绑在标签页上，不绑在这个组件上 —— 用户切到环境/
        * 网络/首页时本组件会卸载，但进程不该跟着死。活着就把它切走期间缓冲的
-       * 输出补回来，不重开；只有真的没了才 spawn。
+       * 输出补回来。没有活进程时，只有用户已经确认打开才启动。
        *
        * 尺寸一起带过去：attach 里会先 resize 再回缓冲，保证回放和画布同一个坐标系。
        */
@@ -187,43 +211,60 @@ export default function TerminalView({
           reused = true;
         }
       } catch {
-        /* 问不到就当没活着，照旧 spawn */
+        /* 接回失败时仍需检查用户有没有发起启动。 */
       }
 
+      if (disposed) return;
+      const expectedRoute = getApprovedRoute(win.id);
+      if (!reused && (!activeRef.current || !expectedRoute)) {
+        if (!disposed) setPhase("exited");
+        return;
+      }
       const r = reused
-        ? { ok: true, reused: true, error: undefined as string | undefined }
+        ? { ok: true, error: undefined, cloned: false, code: undefined }
         : await window.claudeBuddy.spawnTerm({
             id: win.id,
             account: accountId,
             cwd: win.cwd,
             cols: term.cols,
             rows: term.rows,
+            expectedRoute,
             command: win.runsClaude ? "claude" : undefined,
             rawCommand: win.runsClaude ? undefined : win.rawCommand,
+            cloneUrl: getPendingClone(win.id),
             permission: win.permission,
-            prompt: win.runsClaude ? takePendingPrompt(win.id) : undefined,
+            prompt: win.runsClaude ? getPendingPrompt(win.id) : undefined,
             sessionId: win.runsClaude ? win.sessionId : undefined,
-            /**
-             * 恢复回来的窗口：这个 id 上次已经真实用过，jsonl 就在那儿，要接着它。
-             * 刚新建的窗口 id 是全新的，只能当新会话（走 --session-id）。
-             */
-            resumeSessionId: win.runsClaude ? win.resumeSessionId ?? (win.restored ? win.sessionId : undefined) : undefined,
-          });
+            resumeSessionId: win.runsClaude ? win.resumeSessionId : undefined,
+            resumeIfPresent: win.runsClaude && (Boolean(win.restored) || attempt > 0),
+          }).finally(() => onLaunchAttemptEnd(win.id));
 
       // 决策做完了，放行实时数据（等待期间攒下的先补上）
-      live = true;
-      for (const d of pending) term.write(d);
+      if (!disposed) {
+        live = true;
+        for (const d of pending) term.write(d);
+      }
       pending.length = 0;
       return r;
     };
-    void start()
-      .then((r) => {
-        if (r && !r.ok) {
-          term.write(
-            `\x1b[38;5;173m${tr("启动失败", "Failed to start")}: ${r.error ?? tr("未知错误", "Unknown error")}\x1b[0m\r\n`,
-          );
+    void start().then((r) => {
+      if (!r) return;
+      if (r.cloned && clearPendingClone(win.id)) onCloneComplete(win.id);
+      if (r.ok) {
+        clearPendingPrompt(win.id);
+        if (!disposed && !exited) {
+          term.options.disableStdin = false;
+          setPhase("ready");
         }
-      });
+      } else if (!disposed) {
+        setLaunchError({
+          message: r.error ?? tr("终端无法启动。", "The terminal could not start."),
+          missingFolder: r.code === "missingFolder",
+        });
+      }
+    }).catch((error) => {
+      if (!disposed) setLaunchError({ message: error instanceof Error ? error.message : String(error) });
+    });
 
     const ro = new ResizeObserver(() => {
       if (disposed) return;
@@ -248,7 +289,7 @@ export default function TerminalView({
     };
     // 只按窗口 id 建一次；account/cwd 变了自己关窗重开
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [win.id]);
+  }, [win.id, attempt]);
 
   // 外观设置变化：改选项，不重建终端
   useEffect(() => {
@@ -287,7 +328,7 @@ export default function TerminalView({
   // 切到激活：fit + 重新取主题（可能换过明暗）
   useEffect(() => {
     const t = termRef.current;
-    if (!t || !active) return;
+    if (!t || !active || phase !== "ready" || launchError) return;
     t.options.theme = resolveTermTheme(themeId);
     requestAnimationFrame(() => {
       try {
@@ -298,7 +339,13 @@ export default function TerminalView({
         /* 忽略 */
       }
     });
-  }, [active, win.id]);
+  }, [active, win.id, attempt, launchError, phase]);
+
+  const retry = () => onRetryRequested(win.id, () => {
+    setLaunchError(null);
+    setPhase("starting");
+    setAttempt((n) => n + 1);
+  });
 
   return (
     <div
@@ -307,7 +354,31 @@ export default function TerminalView({
       aria-hidden={!active}
       style={{ padding, background: resolveTermTheme(themeId).background }}
     >
-      <div ref={hostRef} style={{ height: "100%" }} />
+      {!launchError && phase === "starting" && (
+        <div className="drift" role="status">
+          {getPendingClone(win.id) ? tr("正在克隆仓库…", "Cloning the repository…") : tr("正在准备终端…", "Preparing the terminal…")}
+        </div>
+      )}
+      {launchError && (
+        <div className="drift" role="alert">
+          <div className="drift-t">
+            <b>{tr("终端启动失败", "Terminal startup failed")}</b>
+            <span>{launchError.message}</span>
+          </div>
+          {launchError.missingFolder
+            ? <button className="btn ghost sm" onClick={onGoHome}>{tr("回首页选择目录", "Choose a folder from Home")}</button>
+            : <button className="btn ghost sm" onClick={onEditNetwork}>{tr("检查出口", "Check exit")}</button>}
+          <button className="btn ghost sm" onClick={retry}>{tr("重试启动", "Retry startup")}</button>
+        </div>
+      )}
+      {!launchError && phase === "exited" && (
+        <div className="drift" role="status">
+          <div className="drift-t"><b>{tr("终端已退出", "Terminal exited")}</b></div>
+          {win.runsClaude && <button className="btn ghost sm" onClick={onOpenShell}>{tr("打开普通终端", "Open a regular terminal")}</button>}
+          <button className="btn ghost sm" onClick={retry}>{tr("重新打开", "Reopen")}</button>
+        </div>
+      )}
+      <div ref={hostRef} className="term-host" />
     </div>
   );
 }

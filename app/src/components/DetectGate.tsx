@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { tr } from "../lib/i18n";
-import { resolveDetect, subscribeDetect, type DetectAsk } from "../lib/detect";
+import { resolveDetect, subscribeDetect, type ActiveAsk } from "../lib/detect";
 import Modal from "./Modal";
 import { IconWarning } from "./iconAliases";
 
@@ -18,7 +18,7 @@ import { IconWarning } from "./iconAliases";
  * 不是催人快点同意。回车 = 取消。
  */
 export default function DetectGate() {
-  const [ask, setAsk] = useState<DetectAsk | null>(null);
+  const [ask, setAsk] = useState<ActiveAsk | null>(null);
   const cancelRef = useRef<HTMLButtonElement>(null);
 
   useEffect(() => subscribeDetect(setAsk), []);
@@ -31,12 +31,13 @@ export default function DetectGate() {
 
   return (
     <Modal
-      onClose={() => resolveDetect(false)}
+      key={ask.id}
+      onClose={() => resolveDetect(ask.id, false)}
       className="dgate"
       label={tr("确认这次检测", "Confirm this check")}
-      onEnter={() => resolveDetect(false)}
+      onEnter={() => resolveDetect(ask.id, false)}
     >
-      {(close) => (
+      {() => (
         <>
           <div className="dgate-h">
             <IconWarning size={15} />
@@ -72,15 +73,12 @@ export default function DetectGate() {
                 "If you skip it, nothing is sent and sessions keep working.",
               )}
             </span>
-            <button ref={cancelRef} className="btn ghost" onClick={() => resolveDetect(false)}>
+            <button ref={cancelRef} className="btn ghost" onClick={() => resolveDetect(ask.id, false)}>
               {tr("取消", "Cancel")}
             </button>
             <button
               className="btn"
-              onClick={() => {
-                resolveDetect(true);
-                close();
-              }}
+              onClick={() => resolveDetect(ask.id, true)}
             >
               {tr("开始检测", "Run the check")}
             </button>

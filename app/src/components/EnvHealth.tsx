@@ -84,6 +84,7 @@ export default function HealthSection({
   onLogin,
   onRotate,
   onCheckExit,
+  onOpenNetworkTest,
   onLoadTraces,
   onClearTraces,
 }: {
@@ -100,6 +101,7 @@ export default function HealthSection({
   onLogin: (browser?: string) => void;
   onRotate: () => void;
   onCheckExit: () => void;
+  onOpenNetworkTest: () => void;
   onLoadTraces: () => void;
   onClearTraces: (keys: string[]) => void;
 }) {
@@ -236,19 +238,23 @@ export default function HealthSection({
           />
         )}
         <Row state={loginRow.state} label={tr("登录", "Sign-in")} value={loginRow.value} note={loginRow.note} action={loginRow.action} />
-        <Row state={exitRow.state} label={tr("出口", "Exit")} value={exitRow.value} note={exitRow.note} action={exitRow.action} />
+        <Row state={exitRow.state} label={tr("出口记录", "Exit record")} value={exitRow.value} note={exitRow.note} action={exitRow.action} />
+        <Row
+          state="info"
+          label={tr("IPv6 出口", "IPv6 exit")}
+          value={tr("到网络测试查看", "Check in Network")}
+          action={{ label: tr("去查看", "Open"), run: onOpenNetworkTest }}
+        />
         <Row state={deviceRow.state} label={tr("设备码", "Device ID")} value={deviceRow.value} note={deviceRow.note} action={deviceRow.action} />
 
-        {/* ── 已生效的防护 ──
-            这几项不靠检测，是软件在起进程时写死的：
-            只要会话是从这里开的，就一定生效。列出来是为了让人
-            能指着屏幕说"我们做了什么"，而不是只有开发者知道。 */}
         <div className="hs-group">{tr("环境隔离", "Environment isolation")}</div>
         <Row
-          state="ok"
-          label={tr("配置隔离", "Config")}
+          state={account.configDir === ".claude" ? "info" : "ok"}
+          label={tr("配置与登录", "Config and sign-in")}
           value={`~/${account.configDir}`}
-          note={tr("目录、凭据各一份", "Own dir and credentials")}
+          note={account.configDir === ".claude"
+            ? tr("与本机默认 Claude Code 共用", "Shared with the default local Claude Code")
+            : tr("此环境使用独立的 Claude Code 配置目录", "This environment uses its own Claude Code directory")}
         />
         <Row
           state="ok"
@@ -259,9 +265,9 @@ export default function HealthSection({
         <div className="hs-group">{tr("应用与痕迹", "App & traces")}</div>
         <Row
           state="ok"
-          label={tr("遥测上报", "Telemetry")}
-          value={tr("已关闭", "Off")}
-          note={tr("Sentry 与产品遥测", "Sentry and product telemetry")}
+          label={tr("CLI 非必要流量", "Non-essential CLI traffic")}
+          value={tr("启动时请求关闭", "Disabled at launch")}
+          note={tr("适用于此应用启动的 Claude Code · 本地遥测记录见下方", "Applies to Claude Code launched here. See local telemetry records below.")}
         />
         <Row
           state="ok"
@@ -296,7 +302,7 @@ export default function HealthSection({
           state={stunDetected ? "bad" : "ok"}
           label={tr("UDP / STUN", "UDP / STUN")}
           value={stunDetected ? tr("检测到外发", "Detected") : tr("没有外发", "None")}
-          note={stunDetected ? tr("代理盖不住 UDP", "Proxies miss UDP") : tr("本应用已堵死", "Sealed in this app")}
+          note={stunDetected ? tr("发现 STUN 流量，请核对相关程序的网络设置", "STUN traffic observed. Check the relevant app’s network settings.") : tr("本次观察未发现 STUN 流量", "No STUN traffic observed during the check")}
         />
         <Row
           state={desktopRunning ? "warn" : "ok"}

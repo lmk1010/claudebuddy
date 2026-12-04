@@ -32,7 +32,10 @@ const fs = require("node:fs");
 const fsp = require("node:fs/promises");
 const { L } = require("./i18n.cjs");
 const os = require("node:os");
+const { randomUUID } = require("node:crypto");
 const { execFile } = require("node:child_process");
+const { connectionArgs, proxyHost } = require("./network.cjs");
+const { isIP } = require("node:net");
 const browsersModule = require("./browsers.cjs");
 
 const DEV_URL = process.env.CLAUDE_BUDDY_DEV_URL || "";
@@ -70,9 +73,11 @@ function dockIconPath() {
 
 /** 活的 PTY：id → IPty */
 const terms = new Map();
+const startingTerms = new Map();
+const completedClones = new Map();
 /** 每个终端的活动记录，用于节奏看护 */
 const activity = new Map();
-/** 正在跑登录流程的终端：termId → { accountId, startedAt } */
+/** 正在跑登录流程的终端，按 termId 索引。 */
 const loginTerms = new Map();
 
 let pty = null;
@@ -166,9 +171,12 @@ const leakModule = require("./leak.cjs");
 const riskModule = require("./risk.cjs");
 const updater = require("./updater.cjs");
 
-/** 当前账号表（从 state 同步进来） */
-function syncAccounts(list) {
-  acct.setAccounts(list);
+let managedExits = new Map();
+
+function syncAccounts(state) {
+  acct.setAccounts(state.accounts);
+  const exits = Array.isArray(state.exits) ? state.exits : [];
+  managedExits = new Map(exits.filter((exit) => exit?.managed).map((exit) => [exit.id, exit.managed]));
 }
 
 /**
@@ -190,11 +198,11 @@ function resolveAccount(input) {
  * bypassPermissions 用官方的 --dangerously-skip-permissions，跟用户在终端里敲的一样。
  */
 const PERMISSION_MODES = new Set(["acceptEdits", "auto", "manual", "dontAsk", "plan"]);
-function claudeCommand(command, permission, prompt, sessionId, resumeId) {
-  if (command !== "claude") return command;
-  let cmd = "claude";
+const SESSION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+function claudeArgs(permission, prompt, sessionId, resumeId) {
+  const args = [];
   const isUuid = (v) =>
-    typeof v === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(v);
+    typeof v === "string" && SESSION_ID.test(v);
   /**
    * 恢复历史会话：接着那个 session id 继续，而不是在同一个目录新开一个空会话。
    *
@@ -204,7 +212,7 @@ function claudeCommand(command, permission, prompt, sessionId, resumeId) {
    * 两者互斥：--resume 已经在指定会话了，再加 --session-id 纯属无意义
    * （CLI 语义上 --resume 本身就把 id 定死了）。
    */
-  if (isUuid(resumeId)) cmd += ` --resume ${resumeId}`;
+  if (isUuid(resumeId)) args.push("--resume", resumeId);
   /**
    * 把会话 id 固定下来。
    *
@@ -216,16 +224,43 @@ function claudeCommand(command, permission, prompt, sessionId, resumeId) {
    *
    * --session-id 只接受 UUID，所以调用方给的值要在这里再校验一次，不能原样拼进命令行。
    */
-  else if (isUuid(sessionId)) cmd += ` --session-id ${sessionId}`;
-  if (permission === "bypassPermissions") cmd += " --dangerously-skip-permissions";
-  else if (PERMISSION_MODES.has(permission)) cmd += ` --permission-mode ${permission}`;
-  // 第一句话：单引号包起来、内部单引号转义，shell 不会解析里面的任何东西；
-  // 前面加 -- 防止以「-」开头的话被当成参数
-  if (typeof prompt === "string" && prompt.trim()) {
-    const p = prompt.trim().slice(0, 8000);
-    cmd += ` -- '${p.replace(/'/g, "'\\''")}'`;
+  else if (isUuid(sessionId)) args.push("--session-id", sessionId);
+  if (permission === "bypassPermissions") args.push("--dangerously-skip-permissions");
+  else if (PERMISSION_MODES.has(permission)) args.push("--permission-mode", permission);
+  if (typeof prompt === "string" && prompt.trim()) args.push("--", prompt.trim().slice(0, 8000));
+  return args;
+}
+
+function shellQuote(value) {
+  return "'" + value.replace(/'/g, "'\\''") + "'";
+}
+
+function routeKey(account) {
+  if (!account) return null;
+  const managed = managedExits.get(account.exitId);
+  return JSON.stringify([account.configDir, account.exitId, account.enforceProxy,
+    acct.proxyOrNothing(account), account.proxy?.noProxy, managed?.subId, managed?.node]);
+}
+
+function hasSavedSession(account, sessionId) {
+  if (typeof sessionId !== "string" || !SESSION_ID.test(sessionId)) return false;
+  const projects = path.join(acct.configDirOf(account), "projects");
+  try {
+    return fs.readdirSync(projects, { withFileTypes: true }).some((dir) =>
+      dir.isDirectory() && fs.statSync(path.join(projects, dir.name, `${sessionId}.jsonl`), { throwIfNoEntry: false })?.isFile());
+  } catch {
+    return false;
   }
-  return cmd;
+}
+
+function workingDirectory(cwd) {
+  const dir = cwd || os.homedir();
+  if (!fs.statSync(dir, { throwIfNoEntry: false })?.isDirectory()) {
+    const error = new Error(L("项目目录已移动或不存在。请选择正确的项目目录。", "The project folder has moved or is missing. Select the correct project folder."));
+    error.code = "missingFolder";
+    throw error;
+  }
+  return dir;
 }
 
 function spawnTerm(opts) {
@@ -246,58 +281,54 @@ function spawnTerm(opts) {
   // 否则"账号隔离"就变成一个可以绕过的约定。
   const resolved = resolveAccount(account);
 
-  /**
-   * 强制代理的主进程兜底。
-   *
-   * 以前 enforceProxy 只在渲染层（App.tsx spawnNow）里判，主进程完全不知道这回事。
-   * 渲染层每多一条起终端的路（恢复会话、快捷键、以后新加的入口）就多一个漏洞，
-   * 而 preload 把 spawnTerm 直接暴露给渲染层 —— 等于「必须走代理」只是句口号。
-   *
-   * 真正的闸放在这里：没有可用的代理配置就直接不起进程（fail-closed）。
-   * 宁可让用户看到一个明确的报错，也不要让 claude 带着家里的宽带 IP 发请求。
-   */
-  if (resolved.enforceProxy) {
-    const px = resolved.proxy;
-    const usable = Boolean(px && px.protocol && px.protocol !== "none" && px.host && px.port);
-    if (!usable) {
-      throw new Error(
-        L(
-          `环境「${resolved.label}」要求必须走代理，但它现在没有可用的出口 —— 已拒绝启动。请到「网络出口」配一条线路。`,
-          `“${resolved.label}” requires a proxy but has no usable exit — startup refused. Configure a route under Exits.`,
-        ),
-      );
-    }
-  }
+  const proxy = acct.requireAccountRoute(resolved);
+  const workingDir = workingDirectory(cwd);
 
   acct.ensureConfigDir(resolved);
 
-  const env = acct.envForAccount(resolved);
+  const env = acct.envForAccount(resolved, { managed: command === "claude" });
   env.CLAUDE_BUDDY_WINDOW = id;
 
   const userShell = process.env.SHELL || "/bin/zsh";
-  /**
-   * 指定了启动命令（起 claude）时，让 shell 直接执行它，而不是等 prompt 出来再「打字」进去：
-   * 打字的做法会把命令回显两遍、还得猜 rc 什么时候跑完。
-   * -l -i 保证 .zprofile / .zshrc 照常加载（nvm、conda 的 PATH 才在）；
-   * claude 退出后 exec 一个普通登录 shell，终端留着继续用。
-   */
-  const args = rawCommand
-    ? ["-l", "-i", "-c", `${rawCommand}; exec ${JSON.stringify(userShell)} -l`]
-    : command
-      ? ["-l", "-i", "-c", `${claudeCommand(command, opts.permission, opts.prompt, opts.sessionId, opts.resumeSessionId)}; exec ${JSON.stringify(userShell)} -l`]
-      : ["-l"];
+  let executable = userShell;
+  let args = ["-l"];
+  let launchArgs = null;
+  if (command === "claude") {
+    const resumeId = opts.resumeSessionId || (opts.resumeIfPresent && hasSavedSession(resolved, opts.sessionId) ? opts.sessionId : undefined);
+    launchArgs = claudeArgs(opts.permission, opts.prompt, opts.sessionId, resumeId);
+  }
+  const bin = launchArgs ? acct.claudeBin() : null;
+  const launchEnv = bin ? checkupModule.claudeExecutionEnv(env, bin) : env;
+  if (launchArgs) {
+    if (!bin) throw new Error(L("找不到 Claude Code，请先安装。", "Claude Code was not found. Install it first."));
+    executable = bin;
+    args = launchArgs;
+  } else if (rawCommand || command) {
+    const script = rawCommand || command;
+    args = ["-l", "-i", "-c", `${script}; exec ${shellQuote(userShell)} -l`];
+  }
 
-  const p = pty.spawn(userShell, args, {
+  const p = pty.spawn(executable, args, {
     name: "xterm-256color",
     cols: cols || 120,
     rows: rows || 32,
-    cwd: cwd && fs.existsSync(cwd) ? cwd : os.homedir(),
-    env,
+    cwd: workingDir,
+    env: launchEnv,
   });
 
   terms.set(id, p);
   activity.set(id, {
     accountId: resolved.id,
+    launchRouteKey: routeKey(resolved),
+    route: {
+      managedCli: Boolean(launchArgs),
+      proxy: proxy ? {
+        protocol: resolved.proxy.protocol,
+        host: proxyHost(resolved.proxy.host),
+        port: Number(resolved.proxy.port),
+      } : null,
+      managedExit: Boolean(proxy && managedExits.has(resolved.exitId)),
+    },
     /** 通知里用目录名当标识 —— 主进程没有窗口标题 */
     cwd: opts.cwd,
     startedAt: Date.now(),
@@ -317,6 +348,7 @@ function spawnTerm(opts) {
    */
   let flagged = false;
   p.onData((data) => {
+    if (terms.get(id) !== p) return;
     if (!flagged && /account is on hold|claude\.ai\/restricted|account has been (suspended|disabled)/i.test(String(data))) {
       flagged = true;
       if (mainWindow && !mainWindow.isDestroyed()) {
@@ -326,6 +358,7 @@ function spawnTerm(opts) {
   });
 
   p.onData((data) => {
+    if (terms.get(id) !== p) return;
     rememberOutput(id, data);
     const a = activity.get(id);
     if (a) {
@@ -342,6 +375,7 @@ function spawnTerm(opts) {
   });
 
   p.onExit(({ exitCode }) => {
+    if (terms.get(id) !== p) return;
     terms.delete(id);
     activity.delete(id);
     /**
@@ -376,6 +410,8 @@ function rememberOutput(id, data) {
 }
 
 function killTerm(id) {
+  startingTerms.get(id)?.controller.abort();
+  completedClones.delete(id);
   const p = terms.get(id);
   if (!p) return;
   try {
@@ -512,6 +548,7 @@ function sampleActivity() {
        * 于是排序永远停在开窗顺序、时间一直是「你点新建的那一刻」。
        */
       lastActivityAt: a.lastDataAt,
+      route: { ...a.route, changed: routeKey(acct.findAccount(a.accountId)) !== a.launchRouteKey },
       /**
        * 真中位数，不是平均值。
        *
@@ -807,47 +844,138 @@ ipcMain.handle("state:load", () => {
    * 只在 state:save 里同步的话，启动后第一次开终端必然拿到空表，
    * 于是报「未知账号」—— 看上去像数据丢了，其实只是没同步。
    */
-  if (state && Array.isArray(state.accounts)) syncAccounts(state.accounts);
+  if (state && Array.isArray(state.accounts)) syncAccounts(state);
   return state;
 });
 ipcMain.handle("state:save", (_e, state) => {
   saveState(state);
   // 账号表由主进程持有；渲染层只是编辑器，目录名在这里再过一道白名单
   if (state && Array.isArray(state.accounts)) {
-    syncAccounts(state.accounts);
+    syncAccounts(state);
   }
   return true;
 });
 
-ipcMain.handle("term:spawn", async (_e, opts) => {
-  try {
-    /**
-     * 开终端前先把过期的凭据续上。
-     *
-     * 否则闲置超过 8 小时的环境，一进来就是 401 ——
-     * 看起来像"号掉了"，其实只是没人去刷新 token。
-     */
-    try {
-      const acc = resolveAccount(opts?.account);
-      const r = await acct.refreshTokenIfNeeded(acc);
-      if (!r.ok && r.reason) {
-        // 续不上不阻断启动：让 CLI 自己报它该报的错，比这里吞掉更有用
-        console.warn(`[token] ${acc.label}: ${r.reason}`);
-      }
-    } catch {
-      /* 账号解析失败交给下面的 spawnTerm 抛 */
+async function requireListeningRoute(account) {
+  const proxy = acct.requireAccountRoute(account);
+  if (!proxy) return null;
+  const host = proxyHost(account.proxy.host);
+  const port = Number(account.proxy.port);
+  const managed = managedExits.get(account.exitId);
+  if (managed) {
+    const instance = instanceModule.get(account.exitId);
+    if (!instance || host !== "127.0.0.1" || instance.port !== port ||
+        instance.subId !== managed.subId || instance.node !== managed.node) {
+      throw new Error(L(
+        "此环境的托管出口尚未就绪。请在「网络出口」启动或重启对应实例，然后重试。",
+        "This environment's managed exit is not ready. Start or restart its instance under Network Exits, then try again.",
+      ));
     }
-    return { ok: true, ...spawnTerm(opts) };
-  } catch (err) {
-    return { ok: false, error: err?.message || String(err) };
   }
+  if (!(await proxyModule.isListening(port, host))) {
+    throw new Error(L(
+      "当前环境的代理端口无法连接。请启动代理或修复「网络出口」，然后重试。",
+      "The configured proxy port is unreachable. Start the proxy or fix it under Network Exits, then try again.",
+    ));
+  }
+  return proxy;
+}
+
+function cloneRepo(url, cwd, account, proxy, signal) {
+  const uri = typeof url === "string" && /^(?:https?|ssh):\/\/[^\s]+$/i.test(url) ? URL.parse(url) : null;
+  const http = uri?.protocol === "https:" || uri?.protocol === "http:";
+  const ssh = uri?.protocol === "ssh:" || (typeof url === "string" && /^git@[^\s:]+:[^\s]+$/.test(url));
+  if ((!http && !ssh) || (http && uri.username) || uri?.password || uri?.search || uri?.hash ||
+      typeof cwd !== "string" || !path.isAbsolute(cwd) || path.dirname(cwd) === cwd) {
+    throw new Error(L("请使用不含登录凭据的 Git 仓库地址。", "Use a Git repository URL without embedded credentials."));
+  }
+  if (ssh && proxy) {
+    throw new Error(L("当前会话使用代理。请提供 HTTPS 仓库地址，或明确选择直连后克隆 SSH 仓库。", "This session uses a proxy. Use an HTTPS repository URL, or explicitly select Direct for an SSH clone."));
+  }
+  acct.ensureConfigDir(account);
+  const env = {
+    ...acct.envForAccount(account, { managed: true }),
+    GIT_TERMINAL_PROMPT: "0",
+    GIT_ALLOW_PROTOCOL: proxy ? "http:https" : "http:https:ssh",
+  };
+  if (proxy) {
+    env.GIT_CONFIG_COUNT = "1";
+    env.GIT_CONFIG_KEY_0 = "http.proxy";
+    env.GIT_CONFIG_VALUE_0 = proxy.replace(/^socks5:\/\//, "socks5h://");
+    env.NO_PROXY = "";
+    env.no_proxy = "";
+  }
+  return new Promise((resolve, reject) => {
+    execFile("/usr/bin/git", ["clone", "--quiet", "--", url, cwd], {
+      cwd: path.dirname(cwd), env, signal, timeout: 180_000,
+    }, (error) => {
+      if (!error) return resolve();
+      reject(new Error(L(
+        "克隆失败。请检查仓库权限、网络出口和目标目录，然后重试。私有仓库需要先配置此环境的 Git 凭据。",
+        "Clone failed. Check repository access, the network exit, and destination, then retry. Private repositories require Git credentials for this environment.",
+      )));
+    });
+  });
+}
+
+async function startTerm(opts, signal) {
+  const { id, cwd, cloneUrl } = opts;
+  let cloned = completedClones.has(id) && completedClones.get(id) === cwd;
+  try {
+    const account = resolveAccount(opts?.account);
+    const expectedRoute = routeKey(opts.expectedRoute ?? account);
+    const verifyConfig = () => {
+      signal.throwIfAborted();
+      if (routeKey(acct.findAccount(account.id)) !== expectedRoute) {
+        throw new Error(L("网络出口已变更，请重试。", "The network exit changed. Try again."));
+      }
+    };
+    verifyConfig();
+    if (opts.command === "claude" && !acct.claudeBin()) {
+      throw new Error(L("找不到 Claude Code，请先安装。", "Claude Code was not found. Install it first."));
+    }
+    workingDirectory(cloneUrl && !cloned && typeof cwd === "string" ? path.dirname(cwd) : cwd);
+    const proxy = await requireListeningRoute(account);
+    verifyConfig();
+    if (cloneUrl && !cloned) {
+      await cloneRepo(cloneUrl, cwd, account, proxy, signal);
+      signal.throwIfAborted();
+      completedClones.set(id, cwd);
+      cloned = true;
+      verifyConfig();
+    }
+    if (opts.command || opts.resumeSessionId) {
+      const r = await acct.refreshTokenIfNeeded(account);
+      if (!r.ok && r.reason) console.warn(`[token] ${r.reason}`);
+      verifyConfig();
+      if (proxy) await requireListeningRoute(account);
+    }
+    verifyConfig();
+    const launched = spawnTerm(opts);
+    completedClones.delete(id);
+    return { ok: true, ...launched, cloned };
+  } catch (err) {
+    return { ok: false, error: err?.message || String(err), code: err?.code, cloned };
+  }
+}
+
+ipcMain.handle("term:spawn", async (_e, opts) => {
+  const id = opts?.id;
+  if (typeof id !== "string" || !id) return { ok: false };
+  if (terms.has(id)) return { ok: true, pid: terms.get(id).pid, reused: true };
+  const current = startingTerms.get(id);
+  if (current) return current.promise;
+  const controller = new AbortController();
+  const promise = startTerm(opts, controller.signal).finally(() => startingTerms.delete(id));
+  startingTerms.set(id, { controller, promise });
+  return promise;
 });
 
-/** 手动续期一个环境的凭据（面板上的"续期"按钮用） */
 ipcMain.handle("account:refresh-token", async (_e, id) => {
   try {
-    const acc = resolveAccount(id);
-    return await acct.refreshTokenIfNeeded(acc, { force: true });
+    const account = resolveAccount(id);
+    await requireListeningRoute(account);
+    return await acct.refreshTokenIfNeeded(account, { force: true });
   } catch (err) {
     return { ok: false, reason: err?.message || String(err) };
   }
@@ -868,6 +996,26 @@ ipcMain.on("term:resize", (_e, { id, cols, rows }) => {
 });
 
 ipcMain.on("term:kill", (_e, { id }) => killTerm(id));
+
+// Restart waits for the old PTY to exit before using the same conversation id again.
+ipcMain.handle("term:stop", async (_e, id) => {
+  const p = terms.get(id);
+  if (!p) return true;
+  return new Promise((resolve) => {
+    const finish = (ok) => {
+      clearTimeout(timer);
+      sub.dispose();
+      resolve(ok);
+    };
+    const sub = p.onExit(() => finish(true));
+    const timer = setTimeout(() => finish(false), 3000);
+    try {
+      p.kill();
+    } catch {
+      finish(!terms.has(id));
+    }
+  });
+});
 
 /**
  * 接回一个还在跑的终端。
@@ -1364,7 +1512,7 @@ const decodeProjectDir = acct.decodeProjectDir;
 ipcMain.handle("proxy:port-open", async (_e, { host = "127.0.0.1", port } = {}) => {
   if (!port) return { open: false };
   try {
-    return { open: await proxyModule.isListening(Number(port), host) };
+    return { open: await proxyModule.isListening(Number(port), proxyHost(host)) };
   } catch {
     return { open: false };
   }
@@ -1493,11 +1641,8 @@ ipcMain.handle("proxy:discover", async (_e, { id } = {}) => {
   } catch {
     /* 账号还没建也能探测 */
   }
-  const [list, direct] = await Promise.all([
-    proxyModule.discoverProxies(current),
-    proxyModule.testDirect(),
-  ]);
-  return { list, directIp: direct.ip ?? null };
+  const list = await proxyModule.discoverProxies(current);
+  return { list, directIp: null };
 });
 
 /**
@@ -1700,20 +1845,10 @@ ipcMain.handle("checkup:recheck", async () => checkupModule.runCheckup());
 const diagnoseModule = require("./diagnose.cjs");
 const nettestModule = require("./nettest.cjs");
 
-/**
- * 网络测试：id 为空 = 本机直连；否则走那个环境的代理。
- * 几个出口（直连 / 所选线路 / IPv6）顺手查归属，界面上要能说清「这是谁家的 IP」。
- */
 ipcMain.handle("net:test", async (_e, { id, rounds } = {}) => {
-  const a = id ? resolveAccount(id) : null;
-  const proxy = a ? acct.proxyOrNothing(a) : null;
-  const r = await nettestModule.run({ proxy, label: a ? a.label : L("本机直连", "Local direct"), rounds });
-  const [direct, route, v6] = await Promise.all([
-    r.exits.direct ? lookupIpInfo(r.exits.direct) : null,
-    r.exits.route ? lookupIpInfo(r.exits.route) : null,
-    r.local.ipv6 ? lookupIpInfo(r.local.ipv6) : null,
-  ]);
-  return { ...r, exitInfo: { direct, route, v6 } };
+  const account = id ? resolveAccount(id) : null;
+  const proxy = account ? await requireListeningRoute(account) : null;
+  return nettestModule.run({ proxy, label: account?.label ?? L("本机直连", "Local direct"), rounds });
 });
 
 /**
@@ -1797,7 +1932,17 @@ ipcMain.handle("app:setLang", (_e, l) => {
 
 ipcMain.handle("account:login", async (_e, { id, browser }) => {
   const a = resolveAccount(id);
-  acct.ensureConfigDir(a);
+  const bin = acct.claudeBin();
+  if (!bin || !pty) return { ok: false, error: L("找不到 Claude Code 或终端组件。", "Claude Code or the terminal component was not found.") };
+  try {
+    const proxy = await requireListeningRoute(a);
+    if (acct.requireAccountRoute(resolveAccount(id)) !== proxy) {
+      throw new Error(L("网络出口已变更，请重试。", "The network exit changed. Try again."));
+    }
+    acct.ensureConfigDir(a);
+  } catch (err) {
+    return { ok: false, error: err?.message || String(err) };
+  }
 
   /**
    * 浏览器钩子：CLI 认 BROWSER 环境变量（实测），把它指到我们的小脚本，
@@ -1805,10 +1950,11 @@ ipcMain.handle("account:login", async (_e, { id, browser }) => {
    * 「复制链接」时不打开，直接放进剪贴板。
    */
   const choice = typeof browser === "string" && browser ? browser : "system";
-  const urlFile = path.join(os.tmpdir(), `claude-buddy-login-${process.pid}-${Date.now().toString(36)}.txt`);
+  const urlDir = fs.mkdtempSync(path.join(os.tmpdir(), "claude-buddy-login-"));
+  const urlFile = path.join(urlDir, "url");
   const hook = browsersModule.ensureHook(app.getPath("userData"));
   let urlSeen = false;
-  const urlPoll = setInterval(() => {
+  const urlPoll = setInterval(async () => {
     let txt = "";
     try {
       txt = fs.readFileSync(urlFile, "utf8");
@@ -1824,48 +1970,58 @@ ipcMain.handle("account:login", async (_e, { id, browser }) => {
     } catch {
       /* 已删 */
     }
-    if (choice === "copy") clipboard.writeText(url.trim());
-    else void browsersModule.open(choice, url.trim());
+    const authorizationUrl = url.trim();
+    const opened = choice !== "copy" && await browsersModule.open(choice, authorizationUrl);
+    if (!opened) clipboard.writeText(authorizationUrl);
     if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.webContents.send("login:url", { id, url: url.trim(), browser: choice });
+      mainWindow.webContents.send("login:url", { id, url: authorizationUrl, browser: opened ? choice : "copy" });
     }
   }, 250);
-  setTimeout(() => clearInterval(urlPoll), 2 * 60 * 1000);
+  const cleanupUrl = () => {
+    clearInterval(urlPoll);
+    try {
+      fs.rmSync(urlDir, { recursive: true, force: true });
+    } catch {
+      /* 私有目录清理失败不影响登录结束 */
+    }
+  };
 
   // 同一账号已有登录进程就先杀，避免两个浏览器回调打架
-  for (const [tid, meta] of loginTerms) {
-    if (meta.accountId === id) {
-      try {
-        terms.get(tid)?.kill();
-      } catch {
-        /* 已退出 */
-      }
-      loginTerms.delete(tid);
-    }
+  for (const meta of loginTerms.values()) {
+    if (meta.accountId === id) meta.finish(null);
   }
 
-  const tid = `login-${id}-${Date.now().toString(36)}`;
-  const userShell = process.env.SHELL || "/bin/zsh";
-  const p = pty.spawn(userShell, ["-l"], {
-    name: "xterm-256color",
-    cols: 120,
-    rows: 30,
-    cwd: os.homedir(),
-    env: { ...acct.envForAccount(a), CLAUDE_BUDDY_LOGIN: "1", BROWSER: hook, CLAUDE_BUDDY_URL_FILE: urlFile },
-  });
+  const tid = `login-${id}-${randomUUID()}`;
+  let p;
+  try {
+    p = pty.spawn(bin, ["auth", "login"], {
+      name: "xterm-256color",
+      cols: 120,
+      rows: 30,
+      cwd: os.homedir(),
+      env: {
+        ...checkupModule.claudeExecutionEnv(acct.envForAccount(a, { managed: true }), bin),
+        CLAUDE_BUDDY_LOGIN: "1",
+        BROWSER: hook,
+        CLAUDE_BUDDY_URL_FILE: urlFile,
+      },
+    });
+  } catch (err) {
+    cleanupUrl();
+    return { ok: false, error: err?.message || String(err) };
+  }
 
   terms.set(tid, p);
-  loginTerms.set(tid, { accountId: id, termId: tid, startedAt: Date.now() });
 
-  // 这几个声明必须在 notify 之前：notify 会同步调用 finishLogin
   let finished = false;
-  let quiet = null;
+  let loginTimeout;
 
   /** 结束登录：关终端 + 通知渲染层 */
   const finishLogin = (code) => {
     if (finished) return;
     finished = true;
-    if (quiet) clearTimeout(quiet);
+    clearTimeout(loginTimeout);
+    cleanupUrl();
     try {
       p.kill();
     } catch {
@@ -1874,58 +2030,18 @@ ipcMain.handle("account:login", async (_e, { id, browser }) => {
     terms.delete(tid);
     loginTerms.delete(tid);
     if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.webContents.send("login:exit", { id, exitCode: code });
+      mainWindow.webContents.send("login:exit", { id, termId: tid, exitCode: code });
     }
   };
 
-  const notify = (data) => {
+  loginTerms.set(tid, { accountId: id, termId: tid, finish: finishLogin });
+  loginTimeout = setTimeout(() => finishLogin(1), 10 * 60 * 1000);
+  p.onData((data) => {
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.webContents.send("term:data", { id: tid, data });
     }
-
-    // 登录是交互会话：claude 退出后 shell 会回到提示符而不是结束。
-    // 所以要盯 CLI 自己的输出 —— 看到成功或失败就收掉这个终端，
-    // 否则界面会永远挂在"等待 CLI 输出"。
-    const clean = String(data).replace(/\x1b\[[0-9;?]*[a-zA-Z]/g, "");
-    if (/Login successful|Successfully authenticated|Logged in as/i.test(clean)) {
-      finishLogin(0);
-    } else if (/OAuth error|Invalid code|authentication failed|Login failed/i.test(clean)) {
-      finishLogin(1);
-    }
-  };
-
-  p.onData(notify);
-  p.onExit(({ exitCode }) => {
-    if (!finished) {
-      terms.delete(tid);
-      loginTerms.delete(tid);
-      finished = true;
-      if (mainWindow && !mainWindow.isDestroyed()) {
-        mainWindow.webContents.send("login:exit", { id, exitCode });
-      }
-    }
   });
-
-  // 等 shell 的 rc 跑完再发命令，否则会被吞掉
-  let fired = false;
-  const fire = () => {
-    if (fired) return;
-    fired = true;
-    if (quiet) clearTimeout(quiet);
-    terms.get(tid)?.write("claude auth login\r");
-  };
-  const arm = () => {
-    if (quiet) clearTimeout(quiet);
-    quiet = setTimeout(fire, 500);
-  };
-  arm();
-  p.onData(arm);
-  setTimeout(fire, 4000);
-
-  // 兜底：10 分钟内没登录成功就收掉，别留一个永不结束的 shell
-  setTimeout(() => {
-    if (!finished) finishLogin(1);
-  }, 10 * 60 * 1000);
+  p.onExit(({ exitCode, signal }) => finishLogin(signal ? 1 : exitCode));
 
   return { ok: true, termId: tid };
 });
@@ -2103,7 +2219,13 @@ ipcMain.handle("account:remove", async (_e, { id, purge }) => {
 /** 检测出口 IP —— 走该账号真实的代理环境变量 */
 ipcMain.handle("account:checkExit", async (_e, { id }) => {
   const a = resolveAccount(id);
-  const r = await acct.checkExitIp(a);
+  let r;
+  try {
+    await requireListeningRoute(a);
+    r = await acct.checkExitIp(a);
+  } catch (error) {
+    return { ok: false, ip: null, reason: error.message };
+  }
   if (!r) return { ok: false, ip: null, reason: L("检测失败：代理不可达或网络不通", "Check failed: proxy unreachable or no network") };
   return { ok: true, ...r };
 });
@@ -2264,23 +2386,9 @@ ipcMain.handle("account:scan", async () => {
 
 /** 关掉登录终端 —— 登录流程结束或用户取消时都必须调，否则 shell 会一直挂着 */
 ipcMain.handle("account:closeLogin", (_e, { id, termId }) => {
-  const target = termId || (id ? loginTerms.get(id)?.termId : undefined);
-  if (!target) return false;
-  const p = terms.get(target);
-  if (p) {
-    try {
-      p.kill();
-    } catch {
-      /* 已退出 */
-    }
-    terms.delete(target);
-  }
-  for (const [tid, meta] of loginTerms) {
-    if (tid === target || meta.accountId === id) loginTerms.delete(tid);
-  }
-  if (mainWindow && !mainWindow.isDestroyed()) {
-    mainWindow.webContents.send("login:exit", { id, exitCode: 0 });
-  }
+  const meta = termId ? loginTerms.get(termId) : [...loginTerms.values()].find((login) => login.accountId === id);
+  if (!meta || meta.accountId !== id) return false;
+  meta.finish(null);
   return true;
 });
 
@@ -2300,33 +2408,27 @@ ipcMain.handle("shell:openExternal", async (_e, url) => {
 const ipInfoCache = new Map();
 ipcMain.handle("ip:info", async (_e, ip) => lookupIpInfo(ip));
 
-async function lookupIpInfo(ip) {
-  if (typeof ip !== "string" || !/^[0-9a-fA-F:.]{3,45}$/.test(ip)) return null;
-  // 城市、国家名按界面语言要：缓存也按语言分开
-  const lang = require("./i18n.cjs").getLang() === "en" ? "en" : "zh-CN";
-  const key = `${lang}:${ip}`;
+async function lookupIpInfo(ip, proxy = null) {
+  if (typeof ip !== "string" || !isIP(ip)) return null;
+  const key = ip;
   if (ipInfoCache.has(key)) return ipInfoCache.get(key);
-  const url = `http://ip-api.com/json/${ip}?fields=status,message,country,countryCode,regionName,city,timezone,isp,org,as,mobile,proxy,hosting&lang=${lang}`;
-  const raw = await new Promise((resolve) => {
-    execFile("curl", ["-sS", "--max-time", "6", url], { timeout: 8000 }, (err, out) => resolve(err ? null : out));
-  });
-  if (!raw) return null;
+  const r = await curlProbe(`https://ipwho.is/${encodeURIComponent(ip)}`, proxy, 6);
   try {
-    const j = JSON.parse(raw);
-    if (j.status !== "success") return null;
+    const j = JSON.parse(r?.body || "");
+    if (!j.success) return null;
     const info = {
       ip,
       country: j.country || "",
-      countryCode: j.countryCode || "",
-      region: j.regionName || "",
+      countryCode: j.country_code || "",
+      region: j.region || "",
       city: j.city || "",
-      timezone: j.timezone || "",
-      isp: j.isp || "",
-      org: j.org || "",
-      as: j.as || "",
-      mobile: Boolean(j.mobile),
-      proxy: Boolean(j.proxy),
-      hosting: Boolean(j.hosting),
+      timezone: j.timezone?.id || "",
+      isp: j.connection?.isp || "",
+      org: j.connection?.org || "",
+      as: j.connection?.asn ? `AS${j.connection.asn}` : "",
+      mobile: Boolean(j.security?.mobile),
+      proxy: Boolean(j.security?.proxy),
+      hosting: Boolean(j.security?.hosting),
     };
     ipInfoCache.set(key, info);
     return info;
@@ -2336,12 +2438,10 @@ async function lookupIpInfo(ip) {
 }
 
 /** curl 一次，拿状态码、耗时和正文。失败返回 null，不抛。 */
-function curlProbe(url, proxy, env, maxTime = 8) {
-  const args = ["-sS", "--max-time", String(maxTime), "-w", "\n__META__%{http_code} %{time_total}"];
-  if (proxy) args.push("-x", proxy);
-  args.push(url);
+function curlProbe(url, proxy, maxTime = 8) {
+  const args = [...connectionArgs(proxy), "-sS", "--max-time", String(maxTime), "-w", "\n__META__%{http_code} %{time_total}", url];
   return new Promise((resolve) => {
-    execFile("curl", args, { timeout: (maxTime + 2) * 1000, env }, (err, out) => {
+    execFile("curl", args, { timeout: (maxTime + 2) * 1000 }, (err, out) => {
       if (err && !out) return resolve(null);
       const i = String(out).lastIndexOf("\n__META__");
       if (i < 0) return resolve(null);
@@ -2367,20 +2467,24 @@ const CLAUDE_BLOCKED = new Set(["CN", "HK", "MO", "RU", "BY", "IR", "KP", "SY", 
  */
 ipcMain.handle("account:netReport", async (_e, { id }) => {
   const a = resolveAccount(id);
-  const env = acct.envForAccount(a);
-  const proxy = acct.proxyOrNothing(a);
+  let proxy;
+  try {
+    proxy = await requireListeningRoute(a);
+  } catch (error) {
+    return { ok: false, reason: error.message };
+  }
 
   const [trace, api, statusPage] = await Promise.all([
-    curlProbe("https://claude.ai/cdn-cgi/trace", proxy, env),
-    curlProbe("https://api.anthropic.com/", proxy, env),
-    curlProbe("https://status.claude.com/api/v2/status.json", proxy, env),
+    curlProbe("https://claude.ai/cdn-cgi/trace", proxy),
+    curlProbe("https://api.anthropic.com/", proxy),
+    curlProbe("https://status.claude.com/api/v2/status.json", proxy),
   ]);
   const tr = {};
   if (trace?.body) for (const line of trace.body.split("\n")) {
     const k = line.indexOf("=");
     if (k > 0) tr[line.slice(0, k)] = line.slice(k + 1).trim();
   }
-  let ip = tr.ip || null;
+  let ip = tr.ip && isIP(tr.ip) ? tr.ip : null;
   if (!ip) ip = (await acct.checkExitIp(a))?.ip ?? null;
   /**
    * 量不到出口时的说明。
@@ -2398,7 +2502,7 @@ ipcMain.handle("account:netReport", async (_e, { id }) => {
      * 实例可能只是还在启动（几百毫秒到两秒），用户看到"端口没开"会以为要自己去配。
      * 先探一下端口，说话才对得上事实。
      */
-    const open = via ? await instanceModule.isListening(a.proxy.port) : false;
+    const open = via ? await instanceModule.isListening(Number(a.proxy.port), proxyHost(a.proxy.host)) : false;
     return {
       ok: false,
       /**
@@ -2424,8 +2528,8 @@ ipcMain.handle("account:netReport", async (_e, { id }) => {
   }
 
   const [info, risk] = await Promise.all([
-    lookupIpInfo(ip),
-    curlProbe(`https://proxycheck.io/v2/${ip}?vpn=1&risk=1&asn=1`, null, process.env, 6).then((r) => {
+    lookupIpInfo(ip, proxy),
+    curlProbe(`https://proxycheck.io/v2/${encodeURIComponent(ip)}?vpn=1&risk=1&asn=1`, proxy, 6).then((r) => {
       try {
         const j = JSON.parse(r?.body || "");
         const d = j[ip];
@@ -3050,6 +3154,7 @@ app.on("window-all-closed", () => {
  * 只在那儿清会漏掉实例。before-quit 是最后一道。
  */
 app.on("before-quit", () => {
+  for (const { controller } of startingTerms.values()) controller.abort();
   instanceModule.stopAll();
   stopActivityWatch();
 });

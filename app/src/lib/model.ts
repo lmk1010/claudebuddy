@@ -773,7 +773,7 @@ export function healthOf(
   if (flags.stunDetected) {
     score -= 40;
     problems += 1;
-    reasons.push(tr("有程序在发 STUN，真实公网 IP 已暴露", "Something sends STUN; the real public IP is exposed"));
+    reasons.push(tr("发现 STUN 流量，相关程序可能公开其出口 IP", "STUN traffic observed. The app may disclose its exit IP"));
   }
   if (flags.desktopRunning) {
     score -= 15;
@@ -797,10 +797,11 @@ export function healthOf(
 /** 把配置拼成 URL —— Claude Code 与 curl 都认这种形式 */
 export function proxyUrl(p: ProxyConfig): string | null {
   if (p.protocol === "none" || !p.host || !p.port) return null;
-  const auth = p.username
-    ? `${encodeURIComponent(p.username)}:${encodeURIComponent(p.password ?? "")}@`
+  const auth = p.username || p.password
+    ? `${encodeURIComponent(p.username ?? "")}:${encodeURIComponent(p.password ?? "")}@`
     : "";
-  return `${p.protocol}://${auth}${p.host}:${p.port}`;
+  const host = p.host.includes(":") && !p.host.startsWith("[") ? `[${p.host}]` : p.host;
+  return `${p.protocol}://${auth}${host}:${p.port}`;
 }
 
 /** 订阅档位的人话：default_claude_max_5x → Max 5x */
@@ -819,8 +820,7 @@ export function tierLabel(tier: string | null | undefined): string {
 
 /** 界面上显示的短形式：socks5://127.0.0.1:1080 */
 export function proxyLabel(p: ProxyConfig): string {
-  const url = proxyUrl(p);
-  return url ?? tr("直连", "Direct");
+  return proxyUrl({ ...p, username: undefined, password: undefined }) ?? tr("直连", "Direct");
 }
 
 /** 一个出口的默认名字：有节点名就用节点名，否则用 host:port */

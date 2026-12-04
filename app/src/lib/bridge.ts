@@ -23,9 +23,11 @@ export interface SpawnOpts {
   cwd: string;
   cols: number;
   rows: number;
+  expectedRoute?: ApprovedSessionRoute;
   command?: string;
   /** 不经 claude，直接跑一条 shell 命令，跑完落到普通 shell */
   rawCommand?: string;
+  cloneUrl?: string;
   /** 启动 claude 时的权限模式；主进程只认白名单 */
   permission?: string;
   /** 第一句话，作为 claude 的启动参数（主进程负责转义） */
@@ -39,6 +41,16 @@ export interface SpawnOpts {
   sessionId?: string;
   /** 恢复一个已有的会话（`claude --resume <id>`），不是在同一目录新开一个 */
   resumeSessionId?: string;
+  resumeIfPresent?: boolean;
+}
+
+export type ApprovedSessionRoute = Pick<Account, "configDir" | "exitId" | "enforceProxy" | "proxy">;
+
+export interface SessionRoute {
+  managedCli: boolean;
+  managedExit: boolean;
+  proxy: { protocol: string; host: string; port: number } | null;
+  changed: boolean;
 }
 
 export interface AccountStatus {
@@ -62,6 +74,7 @@ export interface AccountStatus {
 
 export interface LoginHandle {
   ok: boolean;
+  error?: string;
   termId?: string;
 }
 
@@ -403,13 +416,10 @@ export interface NetTest {
   dns: { host: string; sys: string[]; doh: string[] | null; dohVia: string | null; fake: boolean; bogus: boolean; mismatch: boolean }[];
   local: {
     systemProxy: { kind: string; addr: string }[] | null;
-    processProxy: { key: string; value: string }[];
     tunLikely: boolean;
     fakeIp: boolean;
-    ipv6: string | null;
   };
-  exits: { direct: string | null; route: string | null };
-  exitInfo: { direct: IpInfo | null; route: IpInfo | null; v6: IpInfo | null };
+  exits: { ipv4: string | null; ipv6: string | null };
 }
 
 /** 出口体检：站在 Claude 的角度看一个环境的出口 */
@@ -643,6 +653,7 @@ export interface RiskLogEntry {
 
 export interface ActivityRow {
   id: string;
+  route?: SessionRoute;
   sessionSeconds: number;
   lastHour: number;
   idleSeconds: number;
@@ -708,7 +719,8 @@ export interface ClaudeBuddyBridge {
   loadState(): Promise<unknown>;
   saveState(state: unknown): Promise<boolean>;
 
-  spawnTerm(opts: SpawnOpts): Promise<{ ok: boolean; error?: string; pid?: number }>;
+  spawnTerm(opts: SpawnOpts): Promise<{ ok: boolean; error?: string; code?: string; pid?: number; cloned?: boolean }>;
+  stopTerm(id: string): Promise<boolean>;
   writeTerm(id: string, data: string): void;
   resizeTerm(id: string, cols: number, rows: number): void;
   killTerm(id: string): void;
@@ -840,7 +852,7 @@ export interface ClaudeBuddyBridge {
     id: string,
     purge?: boolean,
   ): Promise<{ ok: boolean; purged?: boolean; configDir?: string; reason?: string }>;
-  onLoginExit(cb: (p: { id: string; exitCode: number }) => void): () => void;
+  onLoginExit(cb: (p: { id: string; termId: string; exitCode: number | null }) => void): () => void;
   /** 会话里看到 Claude 说「账号在暂时风控」时，主进程把这个环境标出来 */
   onAccountFlag(cb: (p: { accountId: string }) => void): () => void;
 

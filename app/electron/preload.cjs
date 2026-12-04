@@ -30,6 +30,7 @@ contextBridge.exposeInMainWorld("claudeBuddy", {
 
   /* ── 终端 ── */
   spawnTerm: (opts) => ipcRenderer.invoke("term:spawn", opts),
+  stopTerm: (id) => ipcRenderer.invoke("term:stop", id),
   writeTerm: (id, data) => ipcRenderer.send("term:write", { id, data }),
   resizeTerm: (id, cols, rows) => ipcRenderer.send("term:resize", { id, cols, rows }),
   killTerm: (id) => ipcRenderer.send("term:kill", { id }),

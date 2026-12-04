@@ -1,4 +1,3 @@
-import { useEffect, useState } from "react";
 import type { IpInfo } from "../lib/bridge";
 import { useContextMenu } from "./ContextMenu";
 import { tr } from "../lib/i18n";
@@ -34,63 +33,38 @@ export const CHECKERS: { readonly label: string; url: (ip: string) => string }[]
 ];
 
 /**
- * 一行小字：🇺🇸 洛杉矶 · 运营商 · [住宅宽带]  查纯净度↗
- * 不占地方，放在任何显示出口 IP 的地方下面。
+ * Explicit links to third-party IP information.
  */
 export default function IpBadge({ ip, compact }: { ip: string | null | undefined; compact?: boolean }) {
-  const [info, setInfo] = useState<IpInfo | null | undefined>(undefined);
   const menu = useContextMenu();
-
-  useEffect(() => {
-    if (!ip) {
-      setInfo(undefined);
-      return;
-    }
-    let alive = true;
-    setInfo(undefined);
-    void window.claudeBuddy.ipInfo(ip).then((r) => alive && setInfo(r));
-    return () => {
-      alive = false;
-    };
-  }, [ip]);
-
   if (!ip) return null;
-  const k = info ? ipKind(info) : null;
-  const place = info ? [info.city || info.region, info.country].filter(Boolean).join(" · ") : "";
+  const open = (element: HTMLElement) => {
+    const rect = element.getBoundingClientRect();
+    menu.open(
+      { clientX: rect.left, clientY: rect.bottom + 4, preventDefault: () => {}, stopPropagation: () => {} },
+      CHECKERS.map((c) => ({ label: c.label, hint: "↗", run: () => void window.claudeBuddy.openExternal(c.url(encodeURIComponent(ip))) })),
+      tr(`查 ${ip} 的纯净度`, `Trust score for ${ip}`),
+    );
+  };
 
   return (
     <span className={`ipb${compact ? " compact" : ""}`}>
-      {info === undefined ? (
-        <span className="ipb-dim">{tr("查询归属…", "Looking up location…")}</span>
-      ) : info === null ? (
-        <span className="ipb-dim">{tr("归属查不到", "Location unavailable")}</span>
-      ) : (
-        <>
-          <span className="ipb-geo" title={`${info.as}\n${info.org}`}>
-            {flag(info.countryCode)} {place}
-            {!compact && info.isp ? ` · ${info.isp}` : ""}
-          </span>
-          {k && (
-            <span className={`ipb-kind ${k.tone}`} title={k.note}>
-              {k.label}
-            </span>
-          )}
-        </>
-      )}
-      {/* span 而不是 button：徽章常被放进可点击的卡片里，按钮套按钮不合法 */}
+      {/* Some callers render the badge inside a clickable card. */}
       <span
         role="button"
         tabIndex={0}
         className="ipb-more"
-        title={tr("在第三方网站查这个 IP 的纯净度", "Check this IP's trust score on a third-party site")}
+        title={tr("在第三方网站查看。网站会看到浏览器的出口。", "Opens a third-party site, which sees the browser's exit.")}
+        onMouseDown={(e) => e.stopPropagation()}
         onClick={(e) => {
           e.stopPropagation();
-          const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
-          menu.open(
-            { clientX: r.left, clientY: r.bottom + 4, preventDefault: () => {}, stopPropagation: () => e.stopPropagation() },
-            CHECKERS.map((c) => ({ label: c.label, hint: "↗", run: () => void window.claudeBuddy.openExternal(c.url(ip)) })),
-            tr(`查 ${ip} 的纯净度`, `Trust score for ${ip}`),
-          );
+          open(e.currentTarget);
+        }}
+        onKeyDown={(e) => {
+          if (e.key !== "Enter" && e.key !== " ") return;
+          e.preventDefault();
+          e.stopPropagation();
+          open(e.currentTarget);
         }}
       >
         {tr("查纯净度 ↗", "Check trust ↗")}

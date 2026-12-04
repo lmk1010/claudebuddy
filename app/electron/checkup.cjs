@@ -26,11 +26,18 @@ const COMMON_PATHS = [
   path.join(os.homedir(), ".local/bin/claude"),
   path.join(os.homedir(), ".claude/local/claude"),
   path.join(os.homedir(), ".bun/bin/claude"),
+  path.join(os.homedir(), ".volta/bin/claude"),
 ];
 
-function run(cmd, args, timeout = 8000) {
+function claudeExecutionEnv(env, bin) {
+  const paths = [bin && path.dirname(bin), ...(env.PATH || "").split(path.delimiter),
+    "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"];
+  return { ...env, PATH: [...new Set(paths.filter(Boolean))].join(path.delimiter) };
+}
+
+function run(cmd, args, env, timeout = 8000) {
   return new Promise((resolve) => {
-    execFile(cmd, args, { timeout, maxBuffer: 1024 * 1024 }, (err, stdout, stderr) => {
+    execFile(cmd, args, { env, timeout, maxBuffer: 1024 * 1024 }, (err, stdout, stderr) => {
       resolve({
         ok: !err,
         code: err ? (typeof err.code === "number" ? err.code : 1) : 0,
@@ -75,14 +82,14 @@ function parseVersion(s) {
 /**
  * 跑全套自检。
  *
- * `shellPath` 是用户登录 shell 的 PATH —— Electron 从 Finder 启动时
- * PATH 很短，直接 spawn 会找不到 claude。所以统一用登录 shell 跑。
+ * 自检使用和应用启动 CLI 相同的 PATH，覆盖 Finder 启动时的精简环境。
  */
 async function runCheckup() {
   const items = [];
 
   // ① Claude Code
   const found = findClaude();
+  const env = claudeExecutionEnv(process.env, found?.path);
   if (!found) {
     items.push({
       key: "claude",
@@ -94,21 +101,22 @@ async function runCheckup() {
       action: "install",
     });
   } else {
-    const v = await run("sh", ["-lc", `"${found.path}" --version`]);
+    const v = await run(found.path, ["--version"], env);
     const ver = parseVersion(v.out);
     items.push({
       key: "claude",
       label: "Claude Code",
-      status: "ok",
-      title: ver ? L(`已安装 ${ver.raw}`, `Installed ${ver.raw}`) : L("已安装", "Installed"),
+      status: v.ok ? "ok" : "fail",
+      title: !v.ok ? L("无法启动 Claude Code", "Claude Code could not start")
+        : ver ? L(`已安装 ${ver.raw}`, `Installed ${ver.raw}`) : L("已安装", "Installed"),
       detail: found.path,
-      fix: null,
+      fix: v.ok ? null : L("在终端运行 claude --version 验证安装，修复后重新检查。", "Run claude --version in Terminal to verify the installation, then retry."),
       action: null,
     });
   }
 
   // ② Node（CLI 是 Node 程序，没有 node 就跑不起来）
-  const nv = await run("sh", ["-lc", "node --version"]);
+  const nv = await run("node", ["--version"], env);
   if (nv.ok && nv.out) {
     const major = Number(nv.out.replace(/^v/, "").split(".")[0]);
     items.push({
@@ -202,4 +210,4 @@ function installClaude(onData) {
   });
 }
 
-module.exports = { runCheckup, installClaude, findClaude };
+module.exports = { runCheckup, installClaude, findClaude, claudeExecutionEnv };

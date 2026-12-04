@@ -25,6 +25,7 @@ export function installBrowserFallback(): void {
       auth: "signedIn" as const,
       email: "mk@personal.dev",
       proxy: { protocol: "none" as const, host: "", port: 0 },
+      enforceProxy: false,
       identity: { userID: "u-preview", machineID: "m-preview", rotateOnNextLaunch: false },
       terminal: { env: {}, shell: "" },
       createdAt: now - 90 * 86400_000,
@@ -98,7 +99,7 @@ export function installBrowserFallback(): void {
   ];
   const previewState = {
     accounts: previewAccounts,
-    windows: previewWindows,
+    windows: previewWindows.map((w) => ({ ...w, startedAt: w.createdAt })),
     activeWindowId: null,
     activeAccountId: "default",
     view: (
@@ -168,6 +169,7 @@ export function installBrowserFallback(): void {
     saveState: async () => true,
 
     spawnTerm: async () => ({ ok: false, error: unsupported }),
+    stopTerm: async () => false,
     writeTerm: () => {},
     resizeTerm: () => {},
     killTerm: () => {},
@@ -183,7 +185,21 @@ export function installBrowserFallback(): void {
     onUpdateState: () => () => {},
     onTermData: () => () => {},
     onTermExit: () => () => {},
-    activity: async () => [],
+    activity: async () => previewWindows.filter(({ id }) => id === "w-p1" || id === "w-p3").map((w) => ({
+      id: w.id,
+      route: {
+        managedCli: true,
+        managedExit: false,
+        proxy: w.accountId === "acc-main" ? { protocol: "http", host: "2001:db8::12", port: 7889 } : null,
+        changed: w.accountId === "acc-main",
+      },
+      sessionSeconds: (now - w.createdAt) / 1000,
+      lastActivityAt: w.lastActivityAt,
+      lastHour: 0,
+      idleSeconds: (now - w.lastActivityAt) / 1000,
+      medianGap: null,
+      buckets: [],
+    })),
 
     /* 代理探测：浏览器里没有本机网络能力 */
     proxyDiscover: async () => ({ list: [], directIp: null }),
@@ -340,13 +356,15 @@ export function installBrowserFallback(): void {
     }),
     netTest: async (id) => {
       await new Promise((r) => setTimeout(r, 900));
+      const account = previewAccounts.find((candidate) => candidate.id === id);
+      const proxied = account?.proxy.protocol === "http";
       const T = (tid: string, host: string, role: string, d: number, c: number, t: number, f: number, j: number, code: number, err?: string) => ({
         id: tid, host, url: `https://${host}/`, role, rounds: 4, okCount: err ? 0 : 4, loss: err ? 100 : 0,
         dns: d, tcp: c, tls: t, ttfb: f, total: d + c + t + f, min: d + c + t + f - j, max: d + c + t + f + j, jitter: j,
         code: err ? 0 : code, remoteIp: "160.79.104.10", tlsOk: err ? null : true, http: "2", error: err ?? null,
       });
       return {
-        ok: true, at: Date.now(), tookMs: 14020, route: { label: id ? "环境" : "本机直连", proxy: id ? "http://127.0.0.1:7890" : null }, rounds: 4,
+        ok: true, at: Date.now(), tookMs: 14020, route: { label: account?.label ?? "本机直连", proxy: proxied ? "127.0.0.1:7890" : null }, rounds: 4,
         targets: [
           T("api", "api.anthropic.com", "模型 API（对话、补全都走这里）", 2, 1, 704, 306, 229, 404),
           T("web", "claude.ai", "登录授权、网页", 2, 0, 584, 303, 146, 200),
@@ -359,13 +377,8 @@ export function installBrowserFallback(): void {
           { host: "claude.ai", sys: ["160.79.104.10"], doh: ["160.79.104.10"], dohVia: "Google", fake: false, bogus: false, mismatch: false },
           { host: "console.anthropic.com", sys: ["160.79.104.10"], doh: ["160.79.104.10"], dohVia: "Google", fake: false, bogus: false, mismatch: false },
         ],
-        local: { systemProxy: [{ kind: "HTTPS", addr: "127.0.0.1:7890" }, { kind: "SOCKS", addr: "127.0.0.1:7890" }], processProxy: [], tunLikely: !id, fakeIp: false, ipv6: "240e:45a:2e02:402d::1" },
-        exits: { direct: "185.186.60.71", route: id ? "185.186.60.71" : null },
-        exitInfo: {
-          direct: { ip: "185.186.60.71", country: "美国", countryCode: "US", region: "加利福尼亚", city: "洛杉矶", isp: "Guidance Hosting Inc", org: "", as: "AS6282", mobile: false, proxy: false, hosting: false },
-          route: null,
-          v6: { ip: "240e::1", country: "中国", countryCode: "CN", region: "安徽", city: "合肥", isp: "China Telecom", org: "", as: "AS4134", mobile: false, proxy: false, hosting: false },
-        },
+        local: { systemProxy: [{ kind: "HTTPS", addr: "127.0.0.1:7890" }], tunLikely: !proxied, fakeIp: false },
+        exits: { ipv4: "203.0.113.42", ipv6: proxied ? null : "2001:db8::42" },
       };
     },
     netReport: async () => ({

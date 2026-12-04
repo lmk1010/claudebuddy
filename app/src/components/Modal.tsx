@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { tr } from "../lib/i18n";
 
@@ -27,12 +27,14 @@ const EXIT_MS = 150;
 
 export function useExit(onClose: () => void) {
   const [closing, setClosing] = useState(false);
-  const doneRef = useRef(false);
+  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => () => {
+    if (timer.current !== null) clearTimeout(timer.current);
+  }, []);
   const close = useCallback(() => {
-    if (doneRef.current) return;
-    doneRef.current = true;
+    if (timer.current !== null) return;
     setClosing(true);
-    setTimeout(onClose, EXIT_MS);
+    timer.current = setTimeout(onClose, EXIT_MS);
   }, [onClose]);
   return { closing, close };
 }
@@ -42,6 +44,7 @@ export default function Modal({
   className = "",
   label,
   onEnter,
+  closeDisabled = false,
   children,
 }: {
   onClose: () => void;
@@ -49,19 +52,20 @@ export default function Modal({
   label: string;
   /** 回车时触发（确认框用）；输入框里的回车不算 */
   onEnter?: () => void;
+  closeDisabled?: boolean;
   children: (close: () => void) => ReactNode;
 }) {
-  const { closing, close } = useExit(onClose);
+  const { closing, close: exit } = useExit(onClose);
+  const close = useCallback(() => {
+    if (!closeDisabled) exit();
+  }, [closeDisabled, exit]);
   const idRef = useRef(0);
-  /**
-   * 层级在首次渲染时就定下来：此刻 stack 里还没有自己，
-   * 所以第一层拿 60、第二层 62。之后 stack 变了也不需要重排 ——
-   * 弹窗一旦打开，它相对其他层的先后就不该再跳。
-   */
-  const [z] = useState(() => BASE_Z + stack.length * 2);
+  const [z, setZ] = useState(BASE_Z);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    if (!stack.length) seq = 0;
     const id = ++seq;
+    setZ(BASE_Z + (id - 1) * 2);
     idRef.current = id;
     stack.push(id);
     return () => {
@@ -77,7 +81,8 @@ export default function Modal({
         e.preventDefault();
         e.stopPropagation();
         close();
-      } else if (e.key === "Enter" && onEnter && !(e.target instanceof HTMLInputElement) && !(e.target instanceof HTMLTextAreaElement)) {
+      } else if (e.key === "Enter" && onEnter &&
+        !(e.target instanceof HTMLElement && e.target.closest("button, input, textarea, select, a, [contenteditable=true]"))) {
         e.preventDefault();
         onEnter();
       }

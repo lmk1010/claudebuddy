@@ -17,7 +17,9 @@ const os = require("node:os");
 const crypto = require("node:crypto");
 const { execFile, spawnSync } = require("node:child_process");
 const { L } = require("./i18n.cjs");
-const { findClaude } = require("./checkup.cjs");
+const { findClaude, claudeExecutionEnv } = require("./checkup.cjs");
+const { connectionArgs, proxyUrl } = require("./network.cjs");
+const { isIP } = require("node:net");
 
 const HOME = process.env.CLAUDE_BUDDY_HOME || os.homedir();
 
@@ -97,7 +99,7 @@ function runClaude(args, env, timeout = 12000, cwd) {
       {
         timeout,
         maxBuffer: 4 * 1024 * 1024,
-        env: { ...process.env, ...env },
+        env: claudeExecutionEnv(env, bin),
         cwd: cwd || HOME,
       },
       (err, stdout, stderr) => {
@@ -118,8 +120,15 @@ function runClaude(args, env, timeout = 12000, cwd) {
  * 隔离的关键：清掉一切可能把两个账号串起来的继承变量，
  * 再显式设置 CLAUDE_CONFIG_DIR 和出口代理。
  */
-function envForAccount(account, { includeProxy = true } = {}) {
-  const env = { ...process.env };
+const managedEnvKeys = [
+  "HOME", "PATH", "USER", "LOGNAME", "SHELL", "TMPDIR", "TMP", "TEMP",
+  "EDITOR", "VISUAL", "DISPLAY", "TERMINFO", "TERMINFO_DIRS",
+];
+
+function envForAccount(account, { includeProxy = true, managed = false } = {}) {
+  const env = managed
+    ? Object.fromEntries(managedEnvKeys.filter((key) => process.env[key] !== undefined).map((key) => [key, process.env[key]]))
+    : { ...process.env };
 
   // 继承来的凭据会把账号指错 —— 必须先清
   delete env.ANTHROPIC_API_KEY;
@@ -135,19 +144,13 @@ function envForAccount(account, { includeProxy = true } = {}) {
   for (const k of Object.keys(env)) {
     if (k === "CLAUDECODE" || k.startsWith("CLAUDE_CODE_")) delete env[k];
   }
-  delete env.HTTPS_PROXY;
-    delete env.HTTP_PROXY;
-    delete env.https_proxy;
-    delete env.http_proxy;
-    delete env.ALL_PROXY;
-    delete env.all_proxy;
-    delete env.NO_PROXY;
-    delete env.no_proxy;
-    delete env.npm_config_proxy;
-    delete env.npm_config_https_proxy;
-    delete env.npm_config_noproxy;
-    delete env.YARN_HTTP_PROXY;
-    delete env.YARN_HTTPS_PROXY;
+  for (const key of [
+    "HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy", "ALL_PROXY", "all_proxy",
+    "NO_PROXY", "no_proxy", "npm_config_proxy", "npm_config_https_proxy", "npm_config_noproxy",
+    "YARN_HTTP_PROXY", "YARN_HTTPS_PROXY",
+  ]) {
+    delete env[key];
+  }
 
   /**
    * 会“把请求指到别人那儿”的变量。
@@ -279,42 +282,18 @@ function envForAccount(account, { includeProxy = true } = {}) {
    */
   env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = "1";
 
-  if (includeProxy) {
-    const p = account.proxy || {};
-    if (p.protocol && p.protocol !== "none" && p.host && p.port) {
-      const auth =
-        p.username || p.password
-          ? `${encodeURIComponent(p.username || "")}:${encodeURIComponent(p.password || "")}@`
-          : "";
-      const url = `${p.protocol}://${auth}${p.host}:${p.port}`;
-            // 大小写两套都设：Claude Code 两种都读（源码里 http_proxy || HTTP_PROXY）
-            env.HTTPS_PROXY = url;
-            env.HTTP_PROXY = url;
-            env.https_proxy = url;
-            env.http_proxy = url;
-            /**
-             * ALL_PROXY 之前是空的 —— 这是个真缺口。
-             *
-             * 有一类工具（部分 Rust / Go / gRPC 的客户端）只认 ALL_PROXY，不看
-             * HTTPS_PROXY。它们会因为"没配代理"而直连，而我们这边一切正常、
-             * 什么也看不出来。mihomo 的 mixed-port 同时提供 HTTP 和 SOCKS，
-             * 所以同一个地址填进去是有效的。
-             */
-            env.ALL_PROXY = url;
-            env.all_proxy = url;
-            env.NO_PROXY = p.noProxy || "localhost,127.0.0.1,::1";
-            env.no_proxy = env.NO_PROXY;
-            /**
-             * npm / pnpm 不读 HTTPS_PROXY，只读自己的 config。
-             * 环境里跑 `npm install` 是很常见的事，不设就是一条绕过代理的路。
-             */
-            env.npm_config_proxy = url;
-            env.npm_config_https_proxy = url;
-            env.npm_config_noproxy = env.NO_PROXY;
-            // yarn 用另一套变量名
-            env.YARN_HTTP_PROXY = url;
-            env.YARN_HTTPS_PROXY = url;
+  const proxy = includeProxy ? proxyOrNothing(account) : null;
+  if (proxy) {
+    for (const key of [
+      "HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy", "ALL_PROXY", "all_proxy",
+      "npm_config_proxy", "npm_config_https_proxy", "YARN_HTTP_PROXY", "YARN_HTTPS_PROXY",
+    ]) {
+      env[key] = proxy;
     }
+    const localOnly = "localhost,127.0.0.1,::1";
+    env.NO_PROXY = account.enforceProxy ? localOnly : account.proxy.noProxy || localOnly;
+    env.no_proxy = env.NO_PROXY;
+    env.npm_config_noproxy = env.NO_PROXY;
   }
 
   return env;
@@ -339,7 +318,12 @@ async function readAuthStatus(account) {
     return { auth: "signedOut", email: null, accountUuid: null, orgUuid: null, tier: null };
   }
 
-  const r = await runClaude(["auth", "status", "--json"], envForAccount(account), 10000);
+  try {
+    requireAccountRoute(account);
+  } catch {
+    return { auth: "unknown", email: null, accountUuid: null, orgUuid: null, tier: null };
+  }
+  const r = await runClaude(["auth", "status", "--json"], envForAccount(account, { managed: true }), 10000);
   let j = null;
   try {
     j = JSON.parse(r.stdout.trim());
@@ -474,33 +458,25 @@ function rotateIdentity(account) {
 /**
  * 检测出口 IP。
  *
- * 走的是**和 Claude Code 完全相同的环境变量**，所以测到的就是这个
- * 账号真正会用的出口 —— 否则测出来的数是假的，比不测更糟。
+ * curl 显式使用账号配置的代理或直连模式。
  *
  * 用两个来源交叉：失败一个还有一个，都失败就返回 null 让界面显示「—」。
  */
 async function checkExitIp(account) {
-  const env = envForAccount(account);
+  const px = requireAccountRoute(account);
   const urls = ["https://api.ipify.org?format=json", "https://ifconfig.co/json"];
 
   for (const url of urls) {
-    const px = proxyOrNothing(account);
-    /**
-     * -x 和它的值必须一起给，不能靠 filter(Boolean) 各自过滤：
-     * 没配代理时 px 是 null，过滤掉 null 却留下裸的 -x，
-     * curl 会把后面的 URL 当成代理地址，报 "no URL specified" ——
-     * 这一步曾经让所有无代理环境的出口 IP 恒为空。
-     */
-    const args = ["-sS", "--max-time", "8", ...(px ? ["-x", px] : []), url];
+    const args = [...connectionArgs(px), "-fsS", "--max-time", "8", url];
     const r = await new Promise((resolve) => {
-      execFile("curl", args, { timeout: 10000, env }, (err, stdout) => resolve(err ? null : stdout));
-    }).catch(() => null);
+      execFile("curl", args, { timeout: 10000 }, (err, stdout) => resolve(err ? null : stdout));
+    });
 
     if (!r) continue;
     try {
       const j = JSON.parse(r);
       const ip = j.ip || j.address;
-      if (ip) {
+      if (typeof ip === "string" && isIP(ip)) {
         return { ip, source: url.includes("ipify") ? "ipify" : "ifconfig", at: Date.now() };
       }
     } catch {
@@ -512,13 +488,18 @@ async function checkExitIp(account) {
 
 /** curl 需要显式 -x，环境变量对它不是全覆盖 */
 function proxyOrNothing(account) {
-  const p = account.proxy || {};
-  if (!p.protocol || p.protocol === "none" || !p.host || !p.port) return null;
-  const auth =
-    p.username || p.password
-      ? `${encodeURIComponent(p.username || "")}:${encodeURIComponent(p.password || "")}@`
-      : "";
-  return `${p.protocol}://${auth}${p.host}:${p.port}`;
+  return proxyUrl(account.proxy);
+}
+
+function requireAccountRoute(account) {
+  const proxy = proxyOrNothing(account);
+  if (!proxy && (account.enforceProxy || (account.proxy?.protocol && account.proxy.protocol !== "none"))) {
+    throw new Error(L(
+      "当前环境的代理配置缺失或无效。请到「网络出口」修复代理，或明确选择直连。",
+      "The environment is missing a valid proxy. Fix it under Network Exits or explicitly select Direct.",
+    ));
+  }
+  return proxy;
 }
 
 // ─────────────────────────────────────────── 环境画像
@@ -836,7 +817,18 @@ function writeCredential(account, full) {
  *
  * 提前 2 分钟续，避免刚好卡在边界上。
  */
-async function refreshTokenIfNeeded(account, { force = false } = {}) {
+const pendingRefreshes = new Map();
+
+function refreshTokenIfNeeded(account, { force = false } = {}) {
+  const key = account.configDir;
+  const pending = pendingRefreshes.get(key);
+  if (pending) return pending;
+  const refresh = refreshCredential(account, force).finally(() => pendingRefreshes.delete(key));
+  pendingRefreshes.set(key, refresh);
+  return refresh;
+}
+
+async function refreshCredential(account, force) {
   const full = readCredential(account);
   if (!full || !full.claudeAiOauth) {
     return { ok: false, reason: L("没有可读的凭据", "No readable credentials") };
@@ -857,46 +849,31 @@ async function refreshTokenIfNeeded(account, { force = false } = {}) {
     client_id: "9d1c250a-e61b-44d9-88ed-5944d1962f5e",
   });
 
-  const json = await new Promise((resolve) => {
-    const req = require("node:https").request(
-      "https://platform.claude.com/v1/oauth/token",
-      {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          "user-agent": "claude-cli/2.1.309 (external, cli)",
-        },
-        timeout: 15000,
-      },
-      (res) => {
-        let buf = "";
-        res.setEncoding("utf8");
-        res.on("data", (c) => (buf += c));
-        res.on("end", () => {
-          if (res.statusCode !== 200) {
-            return resolve({ ok: false, reason: `${res.statusCode}: ${buf.slice(0, 200)}` });
-          }
-          try {
-            resolve({ ok: true, data: JSON.parse(buf) });
-          } catch {
-            resolve({ ok: false, reason: L("返回不是 JSON", "Response is not JSON") });
-          }
-        });
+  const proxy = requireAccountRoute(account);
+  const d = await new Promise((resolve) => {
+    const child = execFile("curl", [
+      ...connectionArgs(proxy), "-fsS", "--max-time", "15",
+      "--header", "content-type: application/json",
+      "--user-agent", "claude-cli/2.1.309 (external, cli)",
+      "--data-binary", "@-", "https://platform.claude.com/v1/oauth/token",
+    ], { timeout: 17000, maxBuffer: 256 * 1024 }, (err, stdout) => {
+      if (err) return resolve(null);
+      try {
+        resolve(JSON.parse(stdout));
+      } catch {
+        resolve(null);
       }
-    );
-    req.on("timeout", () => {
-      req.destroy();
-      resolve({ ok: false, reason: L("超时", "Timed out") });
     });
-    req.on("error", (e) => resolve({ ok: false, reason: String(e.code || e.message) }));
-    req.end(body);
+    child.stdin.on("error", () => {});
+    child.stdin.end(body);
   });
 
-  if (!json.ok) return { ok: false, reason: json.reason };
+  if (!d || typeof d.access_token !== "string" || !d.access_token) {
+    return { ok: false, reason: L("通过当前线路续期失败，请检查出口或重新登录", "Refresh failed on the current route. Check the exit or sign in again.") };
+  }
 
-  // 立刻落盘。refresh token 是一次性轮换的，拿到新值不写回去，
-  // 旧的就废了 —— 这一步不能省，也不能延后。
-  const d = json.data;
+  // refresh token 会轮换，收到新值后立即写回。
+
   o.accessToken = d.access_token;
   if (d.refresh_token) o.refreshToken = d.refresh_token;
   o.expiresAt = Date.now() + (d.expires_in || 28800) * 1000;
@@ -1162,6 +1139,7 @@ module.exports = {
   envForAccount,
   ensureConfigDir,
   runClaude,
+  claudeBin,
   readAuthStatus,
   readOAuthAccount,
   readIdentity,
@@ -1169,6 +1147,7 @@ module.exports = {
   identityFile,
   checkExitIp,
   proxyOrNothing,
+  requireAccountRoute,
   collectProfile,
   remoteHashOf,
   listRepoHashes,

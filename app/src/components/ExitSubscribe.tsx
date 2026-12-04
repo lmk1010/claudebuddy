@@ -35,6 +35,8 @@ export default function ExitSubscribe({
   const [err, setErr] = useState<string | null>(null);
   const [active, setActive] = useState<string | null>(null);
   const [kernelReady, setKernelReady] = useState<boolean | null>(null);
+  const [installingKernel, setInstallingKernel] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
 
   const load = async (prefer?: string) => {
     const r = await window.claudeBuddy.subList();
@@ -45,14 +47,16 @@ export default function ExitSubscribe({
   };
 
   useEffect(() => {
-    void load();
-    void window.claudeBuddy.kernelStatus().then((k) => setKernelReady(Boolean(k.ready)));
+    void load().catch(() => setErr(tr("读取订阅失败，请重试。", "Couldn't load subscriptions. Try again.")));
+    void window.claudeBuddy.kernelStatus().then((k) => setKernelReady(Boolean(k.ready))).catch(() => {
+      setKernelReady(false);
+    });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const add = async () => {
     const u = url.trim();
-    if (!u) return;
+    if (!u || adding) return;
     setAdding(true);
     setErr(null);
     try {
@@ -64,6 +68,8 @@ export default function ExitSubscribe({
       setUrl("");
       onPick(null);
       await load(r.sub?.id);
+    } catch {
+      setErr(tr("订阅添加失败，请重试。", "Couldn't add the subscription. Try again."));
     } finally {
       setAdding(false);
     }
@@ -81,6 +87,8 @@ export default function ExitSubscribe({
       }
       onPick(null);
       await load(r.sub?.id);
+    } catch {
+      setErr(tr("导入失败，请重试。", "Couldn't import the file. Try again."));
     } finally {
       setAdding(false);
     }
@@ -92,6 +100,16 @@ export default function ExitSubscribe({
     : [];
 
   if (subs === null) {
+    if (err) {
+      return (
+        <div className="xp-empty">
+          <div role="alert">{err}</div>
+          <button className="btn" onClick={() => void load().then(() => setErr(null)).catch(() => {})}>
+            {tr("重新读取", "Retry loading")}
+          </button>
+        </div>
+      );
+    }
     return <div className="xp-empty">{tr("读取节点中…", "Loading nodes…")}</div>;
   }
 
@@ -108,18 +126,22 @@ export default function ExitSubscribe({
           </span>
           <button
             className="btn"
-            onClick={() => {
+            disabled={installingKernel}
+            onClick={async () => {
+              setInstallingKernel(true);
               setErr(null);
-              void window.claudeBuddy.kernelInstall().then((r) => {
+              try {
+                const r = await window.claudeBuddy.kernelInstall();
                 if (!r.ok) setErr(r.reason ?? tr("内核安装失败", "Kernel install failed"));
-                else {
-                  setKernelReady(true);
-                  void load();
-                }
-              });
+                else setKernelReady(true);
+              } catch {
+                setErr(tr("内核安装失败，请重试。", "Couldn't install the kernel. Try again."));
+              } finally {
+                setInstallingKernel(false);
+              }
             }}
           >
-            {tr("下载内核", "Download kernel")}
+            {installingKernel ? tr("下载中…", "Downloading…") : tr("下载内核", "Download kernel")}
           </button>
         </div>
       )}
@@ -138,6 +160,9 @@ export default function ExitSubscribe({
           <IconPlus size={11} />
           {adding ? tr("拉取中…", "Fetching…") : tr("添加", "Add")}
         </button>
+      </div>
+      <div className="in-cap">
+        {tr("添加和刷新远程订阅使用系统路由。", "Adding and refreshing remote subscriptions uses the system route.")}
       </div>
 
       {/* 没有订阅链接也不要紧 —— 手里那份本地配置直接导入 */}
@@ -195,16 +220,24 @@ export default function ExitSubscribe({
             ) : (
               <button
                 className="det-k"
-                onClick={() => {
+                disabled={refreshing}
+                onClick={async () => {
                   if (!cur) return;
-                  void window.claudeBuddy.subRefresh({ id: cur.id }).then(async (r) => {
+                  setRefreshing(true);
+                  setErr(null);
+                  try {
+                    const r = await window.claudeBuddy.subRefresh({ id: cur.id });
                     if (!r.ok) setErr(r.reason ?? tr("刷新失败", "Refresh failed"));
-                    await load(cur.id);
-                  });
+                    else await load(cur.id);
+                  } catch {
+                    setErr(tr("刷新失败，请重试。", "Couldn't refresh the subscription. Try again."));
+                  } finally {
+                    setRefreshing(false);
+                  }
                 }}
               >
                 <IconRefresh size={11} />
-                {tr("刷新订阅", "Refresh")}
+                {refreshing ? tr("刷新中…", "Refreshing…") : tr("刷新订阅", "Refresh")}
               </button>
             )}
           </div>
@@ -216,19 +249,21 @@ export default function ExitSubscribe({
                   <span className={`pn-kind k-${g.kind}`}>{tr(KIND_LABEL[g.kind].zh, KIND_LABEL[g.kind].en)}</span>
                   <span className="pn-count">{g.items.length}</span>
                 </div>
-                {g.items.map((n) => (
-                  <button
-                    key={n.name}
-                    className={`xp-node${selected?.node === n.name ? " on" : ""}`}
-                    onClick={() =>
-                      onPick(selected?.node === n.name ? null : { subId: cur!.id, node: n.name, label: n.name })
-                    }
-                  >
-                    <span className={`pn-radio${selected?.node === n.name ? " on" : ""}`} />
-                    <span className="pn-name">{n.name}</span>
-                    <span className="pn-type mono">{n.type}</span>
-                  </button>
-                ))}
+                {cur && g.items.map((n) => {
+                  const picked = selected?.subId === cur.id && selected.node === n.name;
+                  return (
+                    <button
+                      key={n.name}
+                      className={`xp-node${picked ? " on" : ""}`}
+                      aria-pressed={picked}
+                      onClick={() => onPick(picked ? null : { subId: cur.id, node: n.name, label: n.name })}
+                    >
+                      <span className={`pn-radio${picked ? " on" : ""}`} />
+                      <span className="pn-name">{n.name}</span>
+                      <span className="pn-type mono">{n.type}</span>
+                    </button>
+                  );
+                })}
               </div>
             ))}
           </div>

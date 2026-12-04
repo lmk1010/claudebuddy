@@ -1061,6 +1061,12 @@
   position: absolute;
   inset: 0;
   padding: 20px 28px 18px;
+  display: flex;
+  flex-direction: column;
+}
+.term-host {
+  flex: 1;
+  min-height: 0;
 }
 .term-pane[data-hidden="true"] {
   visibility: hidden;

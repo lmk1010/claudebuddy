@@ -10,12 +10,13 @@ import CommandPalette from "./components/CommandPalette";
 import CleanPage from "./components/CleanPage";
 import NetTestPage from "./components/NetTestPage";
 import UsagePage from "./components/Usage";
-import Guide from "./components/Guide";
+import Guide, { type GuideTopic } from "./components/Guide";
 import { setLang, systemLang, tr } from "./lib/i18n";
 import { askDetect } from "./lib/detect";
 import DetectGate from "./components/DetectGate";
 import { invalidateNetReport, resetNetReports } from "./components/NetReport";
-import { setPendingPrompt } from "./lib/pendingPrompt";
+import { clearPendingClone, clearPendingPrompt, getPendingClone, setPendingClone, setPendingPrompt } from "./lib/pendingPrompt";
+import type { ApprovedSessionRoute, SessionRoute } from "./lib/bridge";
 import { browserLabel, defaultBrowser, loadBrowsers } from "./components/LoginButton";
 import Onboarding from "./components/Onboarding";
 import Modal, { ConfirmDialog } from "./components/Modal";
@@ -189,6 +190,7 @@ export default function App() {
   const [, setChecking] = useState<Record<string, boolean>>({});
   /** 从别处直接跳进设置的某个分类（比如账号菜单里的「清理本机」） */
   const [settingsCat, setSettingsCat] = useState<SettingsCat>("general");
+  const [guideTopic, setGuideTopic] = useState<GuideTopic>("direct");
   /** 回调里要读最新 state 又不想把 state 塞进依赖时用 */
   const stateRef = useRef(state);
   stateRef.current = state;
@@ -200,6 +202,7 @@ export default function App() {
     if (state.view !== "settings") lastViewRef.current = state.view;
   }, [state.view]);
   const [loginTerm, setLoginTerm] = useState<Record<string, string>>({});
+  const lastLoginExit = useRef(new Map<string, string>());
   const [traces, setTraces] = useState<Record<string, TraceItem[] | undefined>>({});
   /** 每个环境碰过的仓库指纹：undefined = 还没量（要跑 git，按需取） */
   const [repos, setRepos] = useState<Record<string, string[] | undefined>>({});
@@ -224,6 +227,10 @@ export default function App() {
   const [inspectorOpen, setInspectorOpen] = useState(false);
   const [toast, setToast] = useState<{ title: string; body?: string } | null>(null);
   const [cloneOpen, setCloneOpen] = useState(false);
+  const launchRequests = useRef(new Map<string, ApprovedSessionRoute>());
+  const approveLaunch = useCallback((id: string, { configDir, exitId, enforceProxy, proxy }: Account) => {
+    launchRequests.current.set(id, { configDir, exitId, enforceProxy, proxy });
+  }, []);
   /** 编辑环境弹窗：哪个环境、先停在哪个分类 */
   const [editor, setEditor] = useState<{ id: string; section: EnvSection } | null>(null);
   const drawerAccountId = editor?.id ?? null;
@@ -252,11 +259,9 @@ export default function App() {
 
   // ── 代理探测：找本机可用的小飞机
   const [proxyCandidates, setProxyCandidates] = useState<ProxyCandidate[] | null>(null);
-  const [directIp, setDirectIp] = useState<string | null>(null);
   const [scanningProxy, setScanningProxy] = useState(false);
 
   const loadedRef = useRef(false);
-  const lastIdRef = useRef("");
 
   // ── 启动加载
   useEffect(() => {
@@ -330,7 +335,8 @@ export default function App() {
 
   useEffect(() => {
     if (!loadedRef.current) return;
-    window.claudeBuddy.saveState(state);
+    const windows = state.windows.filter((w) => !getPendingClone(w.id));
+    window.claudeBuddy.saveState(windows.length === state.windows.length ? state : { ...state, windows });
   }, [state]);
 
   // 主题
@@ -356,29 +362,11 @@ export default function App() {
 
   /** 跑环境自检 —— 启动时、装完之后、用户手动点，都走这里 */
   const runCheckup = useCallback(async () => {
-    /**
-     * 先问，再发。
-     *
-     * 这一段以前写的是「会连 api.anthropic.com、cloudflare-dns、dns.google」，
-     * 但 checkup 实际上一条网络请求都没有 —— 它只跑本地的 command -v / 文件检查。
-     * 对着用户虚报联网目标，比不弹窗更糟：它会教人无脑点「允许」。
-     * 现在只说真实会做的事。
-     */
-    const allow = await askDetect({
-      targets: [],
-      exposes: tr(
-        "只读本机的 PATH、claude 版本、配置目录和登录凭据状态，不往外发任何请求。",
-        "It only reads this Mac's PATH, the claude version, config folders and sign-in state. Nothing is sent out.",
-      ),
-      why: tr(
-        "自检会确认 [CC] 装了没有、登录着没有、DNS 有没有泄露。",
-        "The checkup confirms [CC] is installed and signed in, the route works, and DNS is not leaking.",
-      ),
-    });
-    if (!allow) return;
     setCheckingUp(true);
     try {
       setCheckup(await window.claudeBuddy.checkupRun());
+    } catch (error) {
+      setToast({ title: tr("本地检查失败", "Local check failed"), body: String(error) });
     } finally {
       setCheckingUp(false);
     }
@@ -388,13 +376,18 @@ export default function App() {
   const installCli = useCallback(async () => {
     setInstalling(true);
     setInstallLog("");
-    const r = await window.claudeBuddy.checkupInstall();
-    setInstalling(false);
-    setCheckup(await window.claudeBuddy.checkupRecheck());
-    setToast({
-      title: r.ok ? tr("装好了", "Installed") : tr("安装失败", "Install failed"),
-      body: r.ok ? tr("可以继续了", "You can continue") : tr("看下面的日志，或者自己在终端里装", "Check the log below, or install it yourself in a terminal"),
-    });
+    try {
+      const r = await window.claudeBuddy.checkupInstall();
+      setCheckup(await window.claudeBuddy.checkupRecheck());
+      setToast({
+        title: r.ok ? tr("装好了", "Installed") : tr("安装失败", "Install failed"),
+        body: r.ok ? tr("可以继续了", "You can continue") : tr("查看安装日志，或按页面上的命令手动安装。", "Check the install log or use the manual command shown here."),
+      });
+    } catch (error) {
+      setToast({ title: tr("安装失败", "Install failed"), body: String(error) });
+    } finally {
+      setInstalling(false);
+    }
   }, []);
 
   // 装的时候把日志接过来
@@ -414,9 +407,15 @@ export default function App() {
   const scanProxy = useCallback(async () => {
     setScanningProxy(true);
     try {
+      if (!(await askDetect({
+        targets: ["api.ipify.org"],
+        exposes: tr("候选代理线路的出口 IP 和请求时间。", "The candidate proxies' exit IPs and request timing."),
+        why: tr("检查本机检测到的代理端口中，哪些能连接外网。", "Check which of the detected proxy ports can reach the internet."),
+      }))) return;
       const r = await window.claudeBuddy.proxyDiscover(activeAccount?.id);
       setProxyCandidates(r.list);
-      setDirectIp(r.directIp);
+    } catch (error) {
+      setToast({ title: tr("代理检测失败", "Proxy discovery failed"), body: String(error) });
     } finally {
       setScanningProxy(false);
     }
@@ -443,6 +442,7 @@ export default function App() {
    * 离开页面不等于会话停了，进程还在跑就该是绿的。
    */
   const [running, setRunning] = useState<Set<string>>(new Set());
+  const [sessionRoutes, setSessionRoutes] = useState<Record<string, SessionRoute>>({});
   /** 安全状态：常驻右栏顶部，四步全过才显示"环境就绪" */
   const [safetyOpen, setSafetyOpen] = useState(false);
   const safety = useMemo(
@@ -537,6 +537,8 @@ export default function App() {
          */
         const rows = await window.claudeBuddy.activity();
         if (!alive) return;
+        const routes = Object.fromEntries(rows.flatMap(({ id, route }) => route ? [[id, route] as const] : []));
+        setSessionRoutes((prev) => JSON.stringify(prev) === JSON.stringify(routes) ? prev : routes);
         const at = new Map(rows.map((r) => [r.id, r.lastActivityAt] as const));
         setState((s) => {
           let changed = false;
@@ -683,10 +685,12 @@ export default function App() {
     if (!ready) return;
     void refreshAll();
     void window.claudeBuddy.recentProjects(activeAccount?.id).then(setRecent);
-    // 首次启动没走完引导时，先把环境查清楚
-    if (!state.onboarded) void runCheckup();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [ready, refreshAll, activeAccount?.id]);
+
+  useEffect(() => {
+    if (ready && !state.onboarded) void runCheckup();
+  }, [ready, state.onboarded, runCheckup]);
 
   // 登录中轮询：只认 CLI 写下的结果，2 秒一次
   useEffect(() => {
@@ -700,27 +704,30 @@ export default function App() {
 
   // 登录成功后，把该账号的 email 回写到本地账号表
   useEffect(() => {
-    let changed = false;
-    const next = state.accounts.map((a) => {
-      const s = status[a.id];
-      if (!s) return a;
-      const patch: Partial<Account> = {};
-      if (s.auth !== a.auth) patch.auth = s.auth;
-      if (s.email && s.email !== a.email) patch.email = s.email;
-      if (s.tier && s.tier !== a.tier) patch.tier = s.tier;
-      if (s.accountUuid && s.accountUuid !== a.accountUuid) patch.accountUuid = s.accountUuid;
-      if (Object.keys(patch).length === 0) return a;
-      changed = true;
-      return { ...a, ...patch };
+    setState((current) => {
+      let changed = false;
+      const accounts = current.accounts.map((a) => {
+        const snapshot = status[a.id];
+        if (!snapshot) return a;
+        const patch: Partial<Account> = {};
+        if (snapshot.auth !== a.auth) patch.auth = snapshot.auth;
+        if (snapshot.email && snapshot.email !== a.email) patch.email = snapshot.email;
+        if (snapshot.tier && snapshot.tier !== a.tier) patch.tier = snapshot.tier;
+        if (snapshot.accountUuid && snapshot.accountUuid !== a.accountUuid) patch.accountUuid = snapshot.accountUuid;
+        if (!Object.keys(patch).length) return a;
+        changed = true;
+        return { ...a, ...patch };
+      });
+      return changed ? { ...current, accounts } : current;
     });
-    if (changed) setState((s) => ({ ...s, accounts: next }));
   }, [status]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // 登录进程退出：清掉控制台并复核状态，避免界面挂在"等待输出"
   useEffect(() => {
-    const off = window.claudeBuddy.onLoginExit(({ id, exitCode }) => {
+    const off = window.claudeBuddy.onLoginExit(({ id, termId, exitCode }) => {
+      lastLoginExit.current.set(id, termId);
       setLoginTerm((m) => {
-        if (!(id in m)) return m;
+        if (m[id] !== termId) return m;
         const n = { ...m };
         delete n[id];
         return n;
@@ -732,6 +739,11 @@ export default function App() {
           accounts: stateRef.current.accounts.map((a) => (a.id === id ? { ...a, heldAt: undefined } : a)),
         };
         setState((s) => ({ ...s, accounts: s.accounts.map((a) => (a.id === id ? { ...a, heldAt: undefined } : a)) }));
+      } else if (exitCode !== null) {
+        setToast({
+          title: tr("授权未完成", "Authorization did not complete"),
+          body: tr("确认网络出口和浏览器设置后，可以重新登录。", "Check your network exit and browser settings, then try signing in again."),
+        });
       }
       void refreshAccount(id);
     });
@@ -884,38 +896,12 @@ export default function App() {
   } | null>(null);
 
   // ── 建会话
-  const spawnNow = useCallback((account: Account, cwd: string, runsClaude: boolean, firstPrompt?: string, rawCommand?: string, resumeSessionId?: string) => {
-    /**
-     * 强制代理的硬闸。
-     *
-     * 首页那个按钮只是其中一个人口，侧栏、右键、历史会话都能开会话，
-     * 所以拦截只能放在这里——否则"必须走代理"就只是句口号。
-     *
-     * 判据是「出口实测过、且测通了」，不是「填了 host」。
-     * 之前只查 host 有值，于是用户填了个还没开的端口也被放行，
-     * 会话起来却连不上 —— 那正是这条闸要防的情况。
-     */
-    const px = account.proxy;
-    const ex = (stateRef.current.exits ?? []).find((x) => x.id === account.exitId);
-    const hasExit = Boolean(px && px.protocol !== "none" && px.host);
-    // 出口自己测到过 IP 才算可用；没测过或测失败都不算
-    const exitVerified = Boolean(ex?.lastIp);
-
-    if (account.enforceProxy && (!hasExit || !exitVerified)) {
+  const spawnNow = useCallback((account: Account, cwd: string, runsClaude: boolean, firstPrompt?: string, rawCommand?: string, resumeSessionId?: string, cloneUrl?: string) => {
+    if (account.enforceProxy && account.proxy.protocol === "none") {
       setEditor({ id: account.id, section: "network" });
       setToast({
-        title: hasExit
-          ? tr("这个出口还没验证过", "This exit is not verified yet")
-          : tr("这个环境还没配出口", "No exit configured yet"),
-        body: hasExit
-          ? tr(
-              "它设了必须走代理才允许开会话。到网络出口里点「实测出口」，测通了再开会话。",
-              "It requires a proxy before a session can start. Go to Exits, hit Measure exit, and start the session once it responds.",
-            )
-          : tr(
-              "它设了必须走代理才允许开会话，所以这次没有启动。先在网络出口里配一个可用的线路。",
-              "It is set to require a proxy before a session can start, so nothing was launched. Configure a working route first.",
-            ),
+        title: tr("这个环境还没配出口", "No exit configured yet"),
+        body: tr("请配置代理，或在网络出口中明确选择直连。", "Configure a proxy or explicitly choose Direct under Network Exits."),
       });
       return;
     }
@@ -939,6 +925,8 @@ export default function App() {
       ...(rawCommand ? { rawCommand } : {}),
     };
     if (firstPrompt) setPendingPrompt(win.id, firstPrompt);
+    if (cloneUrl) setPendingClone(win.id, cloneUrl);
+    approveLaunch(win.id, account);
     setState((s) => ({
       ...s,
       // 同一个目录开第二个时，页签上要能分得清：api-server · 2
@@ -958,14 +946,14 @@ export default function App() {
       activeWindowId: win.id,
       activeAccountId: account.id,
       view: "session",
-      lastCwd: cwd,
-      lastCwdByAccount: { ...(s.lastCwdByAccount ?? {}), [account.id]: cwd },
+      lastCwd: cloneUrl ? s.lastCwd : cwd,
+      lastCwdByAccount: cloneUrl ? s.lastCwdByAccount : { ...(s.lastCwdByAccount ?? {}), [account.id]: cwd },
     }));
     setShowDiff(false);
     // 进会话先看终端本身，右栏要看再展开
     setInspectorOpen(false);
     void refreshAccount(account.id);
-  }, [refreshAccount, home]);
+  }, [refreshAccount, home, approveLaunch]);
 
   /**
    * 出口闸 —— 开任何会话之前先把出口核实一道。
@@ -1020,7 +1008,8 @@ export default function App() {
       return;
     }
 
-    const cached = exitSeen.get(account.id);
+    const routeKey = JSON.stringify([account.id, account.exitId, p.protocol, p.host, p.port, p.username]);
+    const cached = exitSeen.get(routeKey);
     let seen: ExitSeen;
     if (cached && Date.now() - cached.at < EXIT_TTL) {
       seen = cached;
@@ -1033,7 +1022,7 @@ export default function App() {
        * 不该因此连会话都开不了。但要说清楚跳过了什么。
        */
       const allow = await askDetect({
-        targets: ["api.ipify.org", "ip-api.com"],
+        targets: ["api.ipify.org", "ifconfig.co"],
         exposes: tr(
           `环境「${account.label}」当前的出口 IP 与请求时间。`,
           `The current exit IP of environment “${account.label}”, plus the request time.`,
@@ -1064,7 +1053,7 @@ export default function App() {
         r = null;
       }
       seen = { ok: Boolean(r?.ok && r?.ip), ip: r?.ip ?? null, at: Date.now() };
-      if (seen.ok) exitSeen.set(account.id, seen);
+      if (seen.ok) exitSeen.set(routeKey, seen);
     }
 
     if (!seen.ok || !seen.ip) {
@@ -1089,29 +1078,41 @@ export default function App() {
     run();
   }, []);
 
+  const withLaunchRoute = useCallback((account: Account, run: (current: Account) => void) => {
+    void gateExit(account, () => {
+      const current = stateRef.current.accounts.find((a) => a.id === account.id);
+      if (!current || current.configDir !== account.configDir || current.exitId !== account.exitId ||
+          current.enforceProxy !== account.enforceProxy || JSON.stringify(current.proxy) !== JSON.stringify(account.proxy)) {
+        setToast({ title: tr("环境或出口已变更", "The environment or exit changed"), body: tr("请核对当前设置后再打开会话。", "Review the current settings and open the session again.") });
+        return;
+      }
+      run(current);
+    });
+  }, [gateExit]);
+
   const spawnWindow = useCallback(
-    (account: Account, cwd: string, runsClaude: boolean, firstPrompt?: string, rawCommand?: string, resumeSessionId?: string) => {
-      void gateExit(account, () => spawnNow(account, cwd, runsClaude, firstPrompt, rawCommand, resumeSessionId));
+    (account: Account, cwd: string, runsClaude: boolean, firstPrompt?: string, rawCommand?: string, resumeSessionId?: string, cloneUrl?: string) => {
+      withLaunchRoute(account, (current) => spawnNow(current, cwd, runsClaude, firstPrompt, rawCommand, resumeSessionId, cloneUrl));
     },
-    [spawnNow, gateExit],
+    [spawnNow, withLaunchRoute],
   );
 
-  /** 回到已经在跑的会话也要过闸：终端里那个进程还在，一敲字就带着新 IP 出去了 */
-  const openWindow = useCallback(
-    (id: string) => {
-      const w = state.windows.find((x) => x.id === id);
-      const acc = w ? state.accounts.find((a) => a.id === w.accountId) : undefined;
-      const go = () => update({ activeWindowId: id, view: "session" });
-      if (!acc) return go();
-      void gateExit(acc, go);
-    },
-    [state.windows, state.accounts, update, gateExit],
-  );
+  const requestWindowLaunch = useCallback((id: string, run: () => void) => {
+    const win = stateRef.current.windows.find((w) => w.id === id);
+    const account = stateRef.current.accounts.find((a) => a.id === win?.accountId);
+    if (!account) return;
+    withLaunchRoute(account, (current) => {
+      if (!stateRef.current.windows.some((w) => w.id === id)) return;
+      approveLaunch(id, current);
+      run();
+    });
+  }, [withLaunchRoute, approveLaunch]);
 
-  // 记住最后建的窗口，把首句送进去
-  useEffect(() => {
-    if (activeWindow) lastIdRef.current = activeWindow.id;
-  }, [activeWindow]);
+  const openWindow = useCallback((id: string) => {
+    const go = () => update({ activeWindowId: id, view: "session" });
+    if (running.has(id) || launchRequests.current.has(id)) go();
+    else requestWindowLaunch(id, go);
+  }, [update, requestWindowLaunch, running]);
 
   const pickFolder = useCallback(async (): Promise<string | null> => {
     const picked = await window.claudeBuddy.pickFolder();
@@ -1159,10 +1160,6 @@ export default function App() {
     [activeAccount, state.lastCwd, state.lastCwdByAccount, pickFolder, spawnWindow],
   );
 
-  /**
-   * 从 Git 克隆：选一个父目录 → 在那里起一个属于当前账号的 shell →
-   * 把 git clone && cd && claude 敲进去。走的仍是这个账号的隔离环境。
-   */
   const cloneRepo = useCallback(
     async (url: string) => {
       const acc = activeAccount;
@@ -1171,20 +1168,52 @@ export default function App() {
       if (!parent) return;
       const name = repoName(url);
       setCloneOpen(false);
-      spawnWindow(acc, parent, false);
-      const q = (v: string) => `'${v.replace(/'/g, `'\\''`)}'`;
-      setTimeout(
-        () =>
-          window.claudeBuddy.writeTerm(
-            lastIdRef.current,
-            `git clone ${q(url)} ${q(name)} && cd ${q(name)} && claude\r`,
-          ),
-        1200,
-      );
-      setToast({ title: tr(`正在克隆 ${name}`, `Cloning ${name}`), body: tr(`到 ${prettyName(parent)} 下，完成后自动启动 Claude Code`, `Into ${prettyName(parent)}. Claude Code starts when it finishes`) });
+      const cwd = `${parent.replace(/\/$/, "")}/${name}`;
+      spawnWindow(acc, cwd, true, undefined, undefined, undefined, url);
     },
     [activeAccount, spawnWindow],
   );
+
+  const rememberClonedFolder = useCallback((id: string) => {
+    setState((s) => {
+      const win = s.windows.find((w) => w.id === id);
+      if (!win) return s;
+      return { ...s, lastCwd: win.cwd, lastCwdByAccount: { ...s.lastCwdByAccount, [win.accountId]: win.cwd } };
+    });
+  }, []);
+
+  const requestRestartWindow = useCallback((id: string) => {
+    const win = stateRef.current.windows.find((w) => w.id === id);
+    const account = stateRef.current.accounts.find((a) => a.id === win?.accountId);
+    if (!win || !account) return;
+    setConfirm({
+      title: tr("按当前配置重启会话？", "Restart with the current settings?"),
+      body: tr("当前运行的任务会中断。重启后会续接已保存的对话。", "Running work will stop. The session will resume its saved conversation."),
+      okLabel: tr("重启会话", "Restart session"),
+      onOk: () => {
+        withLaunchRoute(account, async (current) => {
+          try {
+            if (!(await window.claudeBuddy.stopTerm(id))) throw new Error();
+          } catch {
+            setToast({ title: tr("终端尚未退出", "The terminal did not exit"), body: tr("请结束当前任务后重试。", "Finish the running task and try again.") });
+            return;
+          }
+          if (!stateRef.current.windows.some((w) => w.id === id)) return;
+          const nextId = `w-${crypto.randomUUID()}`;
+          approveLaunch(nextId, current);
+          const now = Date.now();
+          setState((s) => {
+            if (!s.windows.some((w) => w.id === id)) return s;
+            return {
+              ...s,
+              windows: s.windows.map((w) => w.id === id ? { ...w, id: nextId, restored: true, startedAt: now, lastActivityAt: now } : w),
+              activeWindowId: s.activeWindowId === id ? nextId : s.activeWindowId,
+            };
+          });
+        });
+      },
+    });
+  }, [withLaunchRoute, approveLaunch]);
 
   /**
    * 请求关闭：先弹确认，确认后才真的关。
@@ -1192,6 +1221,9 @@ export default function App() {
    */
   const closeWindow = useCallback((id: string) => {
     window.claudeBuddy.killTerm(id);
+    launchRequests.current.delete(id);
+    clearPendingPrompt(id);
+    clearPendingClone(id);
     setState((s) => {
       const idx = s.windows.findIndex((w) => w.id === id);
       const windows = s.windows.filter((w) => w.id !== id);
@@ -1325,8 +1357,12 @@ export default function App() {
   const setProxy = useCallback((id: string, proxy: ProxyConfig) => {
     setState((s) => ({
       ...s,
-      accounts: s.accounts.map((a) => (a.id === id ? { ...a, proxy } : a)),
+      accounts: s.accounts.map((a) => a.id === id
+        ? { ...a, proxy, exitId: undefined, enforceProxy: proxy.protocol !== "none", lastExitIp: undefined, lastExitCheckedAt: undefined }
+        : a),
     }));
+    exitSeen.clear();
+    invalidateNetReport(id);
     setExitIp((prev) => ({ ...prev, [id]: null }));
   }, []);
 
@@ -1394,24 +1430,34 @@ export default function App() {
         setState((s) => ({ ...s, accounts: s.accounts.map((a) => (a.id === id ? { ...a, loginBrowser: browser } : a)) }));
       }
       setBusy((b) => ({ ...b, [id]: true }));
-      const r = await window.claudeBuddy.accountLogin(id, choice);
-      setBusy((b) => ({ ...b, [id]: false }));
-      if (r.ok && r.termId) {
-        setLoginTerm((m) => ({ ...m, [id]: r.termId! }));
-        // 点完立刻给个回执：不然界面一点动静没有，人以为没反应
+      try {
+        const r = await window.claudeBuddy.accountLogin(id, choice);
+        const termId = r.termId;
+        if (!r.ok || !termId) throw new Error(r.error ?? tr("请确认已安装 Claude Code。", "Make sure Claude Code is installed."));
+        if (lastLoginExit.current.get(id) === termId) return;
+        setLoginTerm((m) => ({ ...m, [id]: termId }));
         setToast({
-          title: tr("授权页已经在浏览器打开了", "Authorization page opened in your browser"),
-          body: tr(
-            "在浏览器里完成就行，完了会自动回到这里，不需要手动贴码。",
-            "Just finish in the browser; it comes back here automatically, no code to paste.",
-          ),
+          title: tr("正在等待授权链接", "Waiting for the authorization link"),
+          body: tr("授权页面由浏览器打开，并使用浏览器自己的网络设置。", "The authorization page opens in your browser using its own network settings."),
         });
-      } else {
-        setToast({ title: tr("登录启动失败", "Couldn't start sign-in"), body: tr("请确认已安装 claude CLI", "Make sure the claude CLI is installed") });
+      } catch (error) {
+        setToast({ title: tr("登录启动失败", "Couldn't start sign-in"), body: error instanceof Error ? error.message : String(error) });
+      } finally {
+        setBusy((b) => ({ ...b, [id]: false }));
       }
     },
     [],
   );
+
+  const cancelLogin = useCallback((id: string) => {
+    const termId = loginTerm[id];
+    void window.claudeBuddy.accountCloseLogin(id, termId).catch(() => {});
+    setLoginTerm((m) => {
+      const next = { ...m };
+      delete next[id];
+      return next;
+    });
+  }, [loginTerm]);
 
   useEffect(
     () =>
@@ -1449,15 +1495,15 @@ export default function App() {
   const checkExit = useCallback(
     async (id: string) => {
       /**
-       * 先问，再发。这条路会从这个环境的线路打 ipify / ip-api，
+       * 先问，再发。这条路会从这个环境的线路打 ipify / ifconfig.co，
        * 把出口 IP 报给它们 —— 和别处的检测一样，得用户点头。
        */
       const acct = state.accounts.find((a) => a.id === id);
       const allow = await askDetect({
-        targets: ["api.ipify.org", "ip-api.com"],
+        targets: ["api.ipify.org", "ifconfig.co"],
         exposes: tr(
-          `环境「${acct?.label ?? id}」的出口 IP 与归属，以及请求时间。`,
-          `The exit IP and location of environment “${acct?.label ?? id}”, plus the request time.`,
+          `环境「${acct?.label ?? id}」的出口 IP 和请求时间。`,
+          `The exit IP of environment “${acct?.label ?? id}”, plus the request time.`,
         ),
         why: tr(
           "这一步会从这个环境自己的线路发一次请求，确认它到底从哪个 IP 出去。",
@@ -1466,8 +1512,9 @@ export default function App() {
       });
       if (!allow) return;
       setChecking((c) => ({ ...c, [id]: true }));
-      const r = await window.claudeBuddy.accountCheckExit(id);
-      setChecking((c) => ({ ...c, [id]: false }));
+      const r = await window.claudeBuddy.accountCheckExit(id).catch((error) => ({
+        ok: false, ip: null, reason: String(error),
+      })).finally(() => setChecking((c) => ({ ...c, [id]: false })));
       if (!r.ok || !r.ip) {
         setToast({ title: tr("出口检测失败", "Exit check failed"), body: r.reason ?? tr("网络不通或代理不可达", "Network unreachable or proxy unavailable") });
         return;
@@ -1675,6 +1722,20 @@ export default function App() {
   }, [state]);
 
 
+  const feedback = (
+    <>
+      <DetectGate />
+      {toast && (
+        <div className="toast" role="status">
+          <div>
+            <b>{toast.title}</b>
+            {toast.body ? <small>{toast.body}</small> : null}
+          </div>
+        </div>
+      )}
+    </>
+  );
+
   if (!ready) return <div className="shell" />;
 
   // ── 首次引导
@@ -1690,11 +1751,11 @@ export default function App() {
             accounts={state.accounts}
             status={status}
             activeAccount={activeAccount}
+            exits={state.exits ?? []}
             busy={Boolean(activeAccount && busy[activeAccount.id])}
             loginTermId={activeAccount ? (loginTerm[activeAccount.id] ?? null) : null}
             exitIp={exitIp}
             proxyCandidates={proxyCandidates}
-            directIp={directIp}
             scanningProxy={scanningProxy}
             onRunCheckup={() => void runCheckup()}
             onInstall={() => void installCli()}
@@ -1704,6 +1765,7 @@ export default function App() {
             onCreateAccount={addAccount}
             onSelectAccount={(id) => update({ activeAccountId: id })}
             onLogin={login}
+            onCancelLogin={cancelLogin}
             onScanProxy={() => void scanProxy()}
             onSetProxy={setProxy}
             onCheckExit={checkExit}
@@ -1717,11 +1779,16 @@ export default function App() {
               if (!activeAccount) return;
               const id = draft.id ?? `x-${Date.now().toString(36)}`;
               const { id: _dropped, ...rest } = draft;
+              exitSeen.clear();
+              invalidateNetReport(activeAccount.id);
+              setExitIp((prev) => ({ ...prev, [activeAccount.id]: null }));
               setState((s) => ({
                 ...s,
                 exits: [...(s.exits ?? []), { ...rest, id }],
                 accounts: s.accounts.map((a) =>
-                  a.id === activeAccount.id ? { ...a, exitId: id, proxy: { ...draft.proxy } } : a,
+                  a.id === activeAccount.id
+                    ? { ...a, exitId: id, proxy: { ...draft.proxy }, enforceProxy: true, lastExitIp: undefined, lastExitCheckedAt: undefined }
+                    : a,
                 ),
               }));
             }}
@@ -1737,6 +1804,7 @@ export default function App() {
             }
           />
         </div>
+        {feedback}
       </div>
     );
   }
@@ -1782,7 +1850,7 @@ export default function App() {
               const list = await window.claudeBuddy.accountSessions(id);
               setSessionsByAccount((m) => ({ ...m, [id]: list }));
             }}
-            onOpen={(id) => update({ activeWindowId: id, view: "session" })}
+            onOpen={openWindow}
             onRequestClose={requestCloseWindow}
             onResume={(id, cwd, sessionId) => {
               const acc = state.accounts.find((a) => a.id === id);
@@ -1861,7 +1929,9 @@ export default function App() {
               cursorBlink={state.cursorBlink}
               copyOnSelect={state.copyOnSelect}
               ptyOk={ptyOk}
-              onSelect={(id) => update({ activeWindowId: id })}
+              running={running}
+              sessionRoutes={sessionRoutes}
+              onSelect={openWindow}
               onToggleConsole={() => setShowDiff(false)}
               onTogglePanel={() => setInspectorOpen((v) => !v)}
               panelOpen={inspectorOpen}
@@ -1878,6 +1948,16 @@ export default function App() {
               onRequestCloseOthers={requestCloseOthers}
               onRename={renameWindow}
               onEditNetwork={(id) => setEditor({ id, section: "network" })}
+              onCloneComplete={rememberClonedFolder}
+              onRestart={requestRestartWindow}
+              getApprovedRoute={(id) => launchRequests.current.get(id)}
+              onLaunchAttemptEnd={(id) => launchRequests.current.delete(id)}
+              onRetryRequested={requestWindowLaunch}
+              onOpenShell={(win) => {
+                const account = state.accounts.find((a) => a.id === win.accountId);
+                if (account) spawnWindow(account, win.cwd, false);
+              }}
+              onGoHome={goNew}
               termState={state}
               onTermChange={update}
               showDiff={showDiff}
@@ -1950,6 +2030,10 @@ export default function App() {
             onLogout={() => logout(drawerAccount.id)}
             onRotate={() => rotate(drawerAccount.id)}
             onCheckExit={() => void checkExit(drawerAccount.id)}
+            onOpenNetworkTest={() => {
+              setEditor(null);
+              update({ view: "network", activeAccountId: drawerAccount.id });
+            }}
             peers={state.accounts.map((a) => ({
               ...a,
               identity: { ...a.identity, ...status[a.id]?.identity },
@@ -1961,7 +2045,10 @@ export default function App() {
             exits={state.exits ?? []}
             onUseExit={(exitId) => {
               const ex = (state.exits ?? []).find((e) => e.id === exitId);
-              // exitId 和 proxy 一起写：proxy 是启动进程实际用的那份，必须同步
+              if (!ex && exitId) return;
+              exitSeen.clear();
+              invalidateNetReport(drawerAccount.id);
+              setExitIp((prev) => ({ ...prev, [drawerAccount.id]: null }));
               patchAccount(drawerAccount.id, {
                 exitId,
                 proxy: ex ? { ...ex.proxy } : { protocol: "none", host: "", port: 0 },
@@ -1974,7 +2061,9 @@ export default function App() {
                  * 新出口的 IP 由它自己实测后写回 exit.lastIp，
                  * 环境这边的基线等下一次实测再建立。
                  */
+                enforceProxy: Boolean(ex),
                 lastExitIp: ex?.lastIp,
+                lastExitCheckedAt: ex?.checkedAt,
               });
             }}
             onCreateExit={(draft) => {
@@ -1984,7 +2073,10 @@ export default function App() {
                           const { id: _ignored, ...rest } = draft;
                           setState((s) => ({ ...s, exits: [...(s.exits ?? []), { ...rest, id }] }));
                           // 新建完直接给当前环境用上，省一次点击
-                          patchAccount(drawerAccount.id, { exitId: id, proxy: { ...draft.proxy } });
+                          exitSeen.clear();
+                          invalidateNetReport(drawerAccount.id);
+                          setExitIp((prev) => ({ ...prev, [drawerAccount.id]: null }));
+                          patchAccount(drawerAccount.id, { exitId: id, proxy: { ...draft.proxy }, enforceProxy: true, lastExitIp: undefined, lastExitCheckedAt: undefined });
                         }}
             onRenameExit={(id, label) =>
               setState((s) => ({ ...s, exits: (s.exits ?? []).map((e) => (e.id === id ? { ...e, label } : e)) }))
@@ -2023,38 +2115,11 @@ export default function App() {
                           }))
                         }
             onRefresh={() => refreshAccount(drawerAccount.id)}
-            /**
-             * 开一个**真终端**自己验。
-             *
-             * 界面上那个 IP 是应用测的，用户凭什么信？给他一个普通 shell，
-             * 环境变量、curl、任何命令都能自己跑 —— 验证手段不该只有"信我们"。
-             *
-             * 进来先自动跑一条自测：打印代理变量 + 当前出口 IP，
-             * 然后落到普通 shell，想继续查什么都能查。
-             */
             onOpenShell={() => {
-              const cmd = [
-                `echo ""`,
-                `echo "── 这个环境的代理设置 ──"`,
-                `echo "HTTPS_PROXY=$HTTPS_PROXY"`,
-                `echo ""`,
-                `echo "── 实际出口 IP ──"`,
-                `curl -s --max-time 10 https://api.ipify.org; echo`,
-                `echo ""`,
-                `echo "（下面是普通 shell，想自己再验就继续敲）"`,
-              ].join("; ");
-              spawnWindow(drawerAccount, home, false, undefined, cmd);
+              spawnWindow(drawerAccount, home, false);
               setEditor(null);
             }}
-            onCancelLogin={() => {
-              const tid = loginTerm[drawerAccount.id];
-              void window.claudeBuddy.accountCloseLogin(drawerAccount.id, tid);
-              setLoginTerm((m) => {
-                const n = { ...m };
-                delete n[drawerAccount.id];
-                return n;
-              });
-            }}
+            onCancelLogin={() => cancelLogin(drawerAccount.id)}
             onOpenTerminal={() =>
               spawnWindow(drawerAccount, state.lastCwdByAccount?.[drawerAccount.id] ?? state.lastCwd ?? home, true)
             }
@@ -2115,6 +2180,8 @@ export default function App() {
           <>
             <div className="wh" />
             <Guide
+              key={guideTopic}
+              initialTopic={guideTopic}
               onGo={(to) => {
                 if (to === "home" || to === "sessions" || to === "accounts") update({ view: to });
                 else if (to === "net") update({ view: "network" });
@@ -2139,11 +2206,19 @@ export default function App() {
           />
         )}
 
-        {view === "network" && (
-          <>
-            <div className="wh" />
-            <NetTestPage accounts={state.accounts} />
-          </>
+        {view === "network" && <div className="wh" />}
+        {(view === "network" || (view === "settings" && settingsCat === "guide" && lastViewRef.current === "network")) && (
+          <div style={{ display: view === "network" ? "contents" : "none" }}>
+            <NetTestPage
+              accounts={state.accounts}
+              activeAccountId={activeAccount?.id ?? null}
+              onOpenGuide={() => {
+                setGuideTopic("ipv6");
+                setSettingsCat("guide");
+                update({ view: "settings" });
+              }}
+            />
+          </div>
         )}
 
         {view === "settings" && settingsCat === "clean" && (
@@ -2311,7 +2386,7 @@ export default function App() {
         </>
       )}
 
-      {cloneOpen && <CloneDialog onClose={() => setCloneOpen(false)} onClone={(u) => void cloneRepo(u)} />}
+      {cloneOpen && <CloneDialog onClose={() => setCloneOpen(false)} onClone={cloneRepo} />}
 
       {createOpen && (
         <CreateEnvDialog
@@ -2486,22 +2561,7 @@ export default function App() {
         </Modal>
       )}
 
-      {/*
-       * 检测确认闸门。挂在最外层、只在需要时自己渲染。
-       *
-       * 它不在某个页面里，是因为检测可能从任何地方发起：环境详情、
-       * 出口列表、引导、启动时的自检。放在根部才能保证"每一个都拦得住"。
-       */}
-      <DetectGate />
-
-      {toast && (
-        <div className="toast">
-          <div>
-            <b>{toast.title}</b>
-            {toast.body ? <small>{toast.body}</small> : null}
-          </div>
-        </div>
-      )}
+      {feedback}
 
       {/* 展开侧栏按钮必须放在 DOM 最后：Electron 按 DOM 顺序合并拖拽区，
           放在前面会被后面顶栏的 -webkit-app-region: drag 盖掉，看得见却点不动 */}
@@ -2748,20 +2808,38 @@ function MenuBody({
 
 /** git@github.com:a/b.git / https://x/a/b → b */
 function repoName(url: string): string {
-  const tail = url.trim().replace(/\/+$/, "").split(/[/:]/).pop() ?? "repo";
-  return tail.replace(/\.git$/, "") || "repo";
+  const tail = url.trim().replace(/\/+$/, "").split(/[/:]/).pop() ?? "";
+  const name = tail.replace(/\.git$/, "").replace(/[^\p{L}\p{N}_.-]+/gu, "-");
+  return !name || /^\.+$/.test(name) ? "repo" : name;
 }
 
-function CloneDialog({ onClose, onClone }: { onClose: () => void; onClone: (url: string) => void }) {
+function CloneDialog({ onClose, onClone }: { onClose: () => void; onClone: (url: string) => Promise<void> }) {
   const [url, setUrl] = useState("");
+  const picking = useRef(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState(false);
   const ok = /^(https?:\/\/|git@|ssh:\/\/)\S+$/.test(url.trim());
+  const submit = async () => {
+    if (!ok || picking.current) return;
+    picking.current = true;
+    setBusy(true);
+    setError(false);
+    try {
+      await onClone(url.trim());
+    } catch {
+      setError(true);
+    } finally {
+      picking.current = false;
+      setBusy(false);
+    }
+  };
   return (
-    <Modal onClose={onClose} className="dlg-sm" label={tr("从 Git 克隆", "Clone from Git")}>
+    <Modal onClose={onClose} closeDisabled={busy} className="dlg-sm" label={tr("从 Git 克隆", "Clone from Git")}>
       {(close) => (
         <>
           <div className="dlg-h">
             <h2>{tr("从 Git 克隆", "Clone from Git")}</h2>
-            <button className="ib" title={tr("关闭 esc", "Close esc")} onClick={close}>
+            <button className="ib" title={tr("关闭 esc", "Close esc")} onClick={close} disabled={busy}>
               <IconClose />
             </button>
           </div>
@@ -2770,18 +2848,20 @@ function CloneDialog({ onClose, onClone }: { onClose: () => void; onClone: (url:
             className="dlg-in mono selectable"
             autoFocus
             value={url}
+            readOnly={busy}
             placeholder="https://github.com/owner/repo.git"
             onChange={(e) => setUrl(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === "Enter" && ok) onClone(url.trim());
+              if (e.key === "Enter" && !e.nativeEvent.isComposing) void submit();
             }}
           />
+          {error && <p role="alert">{tr("打不开目录选择器，请重试。", "Could not open the folder picker. Try again.")}</p>}
           <div className="dlg-acts">
-            <button className="btn ghost" onClick={close}>
+            <button className="btn ghost" onClick={close} disabled={busy}>
               {tr("取消", "Cancel")}
             </button>
-            <button className="btn pri" disabled={!ok} onClick={() => onClone(url.trim())}>
-              {tr("选择目录并克隆", "Choose folder and clone")}
+            <button className="btn pri" disabled={!ok || busy} onClick={() => void submit()}>
+              {busy ? tr("等待选择目录…", "Waiting for a folder…") : tr("选择目录并克隆", "Choose folder and clone")}
             </button>
           </div>
         </>

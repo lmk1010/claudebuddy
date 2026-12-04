@@ -17,6 +17,7 @@
 
 const { execFile } = require("node:child_process");
 const { L } = require("./i18n.cjs");
+const { connectionArgs } = require("./network.cjs");
 
 const TTL_MS = 3 * 60 * 1000;
 const cache = new Map();
@@ -45,10 +46,7 @@ function norm({ ip, country, city, isp }) {
  */
 function curl(url, via = null, timeoutMs = 8000) {
   return new Promise((resolve) => {
-    const args = ["-sS", "--max-time", String(Math.ceil(timeoutMs / 1000))];
-    if (via) args.push("-x", via);
-    else args.push("--noproxy", "*");
-    args.push(url);
+    const args = [...connectionArgs(via), "-fsS", "--max-time", String(Math.ceil(timeoutMs / 1000)), url];
     execFile("curl", args, { timeout: timeoutMs + 1500 }, (err, out) =>
       resolve(err ? null : String(out)),
     );

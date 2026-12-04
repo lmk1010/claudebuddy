@@ -2,9 +2,9 @@ import { useMemo, useRef, useState, type CSSProperties } from "react";
 import ContextMenu from "./ContextMenu";
 import { IconEdit } from "./Rename";
 import type { Account, BuddyState, GitInfo, PermissionMode, ShellWindow } from "../lib/model";
-import { fmtDuration, proxyLabel } from "../lib/model";
+import type { ApprovedSessionRoute, SessionRoute } from "../lib/bridge";
+import { fmtDuration } from "../lib/model";
 import TerminalView from "./TerminalView";
-import { NetScore, useNetReport } from "./NetReport";
 import { useExitDrift } from "../lib/drift";
 import TermSettings from "./TermSettings";
 import { TERM_PADDING } from "../lib/termThemes";
@@ -34,6 +34,8 @@ interface Props {
   cursorBlink: boolean;
   copyOnSelect: boolean;
   ptyOk: boolean;
+  running: ReadonlySet<string>;
+  sessionRoutes: Record<string, SessionRoute>;
   onSelect: (id: string) => void;
   onToggleConsole: () => void;
   /** 右栏开关。之前这个按钮错绑到了 onToggleConsole，点了只会切终端/改动 */
@@ -50,6 +52,13 @@ interface Props {
   onRename: (id: string, title: string) => void;
   /** 打开某个环境的「网络出口」 */
   onEditNetwork: (id: string) => void;
+  onCloneComplete: (id: string) => void;
+  onRestart: (id: string) => void;
+  getApprovedRoute: (id: string) => ApprovedSessionRoute | undefined;
+  onLaunchAttemptEnd: (id: string) => void;
+  onRetryRequested: (id: string, run: () => void) => void;
+  onOpenShell: (win: ShellWindow) => void;
+  onGoHome: () => void;
   /** 终端外观（配色 / 字体 / 字号 / 行高 / 边距），顶栏「Aa」面板里改 */
   termState: BuddyState;
   onTermChange: (patch: Partial<BuddyState>) => void;
@@ -76,6 +85,8 @@ export default function SessionMain({
   cursorBlink,
   copyOnSelect,
   ptyOk,
+  running: runningTerms,
+  sessionRoutes,
   onSelect,
   onTogglePanel,
   panelOpen,
@@ -85,6 +96,13 @@ export default function SessionMain({
   onRequestCloseOthers,
   onRename,
   onEditNetwork,
+  onCloneComplete,
+  onRestart,
+  getApprovedRoute,
+  onLaunchAttemptEnd,
+  onRetryRequested,
+  onOpenShell,
+  onGoHome,
   termState,
   onTermChange,
   onToggleConsole,
@@ -99,25 +117,15 @@ export default function SessionMain({
   }, [accounts]);
 
   const running = active ? Date.now() - active.startedAt : 0;
-  /**
-   * 出口 IP 和分数取同一份报告。
-   *
-   * 和其他地方一样：IP 从 state 取、分数从报告取的话，两个数据源刷新节奏不同，
-   * 中间会出现"显示 A 的 IP、配 B 的分数"。同一个 hook 内部有缓存和合并，
-   * 和旁边那个 <NetScore> 共享同一份结果，不会多发请求。
-   */
   const shAcct = active ? accountById.get(active.accountId) : undefined;
-  const shReport = useNetReport(shAcct?.id, shAcct ? proxyLabel(shAcct.proxy) : "");
-  const shExitIp = shReport?.ip ?? shAcct?.lastExitIp ?? null;
-  /**
-   * 这个会话跑着的时候，出口还在不在。
-   *
-   * 开会话前有闸，跑起来之后就没人看了 —— 而真实出事方式恰恰是运行中掉线：
-   * mihomo 崩了、订阅到期、用户把代理软件关了。那时 HTTPS_PROXY 指向一个
-   * 没人监听的端口，Claude Code 会静默降级成直连，账号那边看到的就是异地登录。
-   * 这里只看本机端口，不发任何请求。
-   */
-  const drift = useExitDrift(shAcct ?? null, Boolean(active));
+  const route = active ? sessionRoutes[active.id] : undefined;
+  const proxy = route?.proxy;
+  const drift = useExitDrift(proxy ?? null);
+  const routeLabel = !route ? tr("未启动", "Not started")
+    : !proxy ? tr("直连（系统路由）", "Direct (system route)")
+      : route.managedExit ? tr("托管代理", "Managed proxy") : tr("自定义代理", "Custom proxy");
+  const routeAddress = proxy ? `${proxy.host.includes(":") ? `[${proxy.host}]` : proxy.host}:${proxy.port}` : "";
+  const tabRefs = useRef(new Map<string, HTMLDivElement>());
   const [renaming, setRenaming] = useState<string | null>(null);
   /**
    * 输入预检的提示。
@@ -158,26 +166,20 @@ export default function SessionMain({
               {accountById.get(active.accountId)!.label}
             </span>
           )}
-          {/* 当前环境的出口和信任分：会话里最该一眼看到的就是「我现在从哪出去、干不干净」 */}
-          {active && accountById.get(active.accountId) && (
+          {active && shAcct && (
             <button
               className="sh-net"
               onClick={() => onEditNetwork(active.accountId)}
               title={
-                shAcct
-                  ? tr(
-                      `Claude 看到的出口 IP${shExitIp ? `：${shExitIp}` : "（还没测到）"} · 本机线路 ${proxyLabel(shAcct.proxy)} · 点开看体检`,
-                      `Exit IP Claude sees${shExitIp ? `: ${shExitIp}` : " (not measured yet)"} · local route ${proxyLabel(shAcct.proxy)} · click for health check`,
-                    )
-                  : tr("这个环境的网络出口 · 点开看体检", "This environment's network exit · click for health check")
+                route
+                  ? tr(`启动线路 · ${routeLabel} ${routeAddress} · 公网出口请在网络体检中核对`,
+                    `Launch route · ${routeLabel} ${routeAddress} · Verify the public exit in network diagnostics`)
+                  : tr("查看环境的网络设置", "Open this environment's network settings")
               }
             >
               <IconGlobe size={12} />
-              {/* 显示公网出口 IP —— 127.0.0.1:7950 是内部实现，对用户没意义 */}
-              <span className="mono">
-                {!shAcct ? tr("直连", "Direct") : shReport?.starting ? tr("启动中…", "Starting…") : (shExitIp ?? tr("测出口…", "Measuring…"))}
-              </span>
-              <NetScore accountId={active.accountId} proxyKey={proxyLabel(shAcct!.proxy)} />
+              <span>{routeLabel}</span>
+              {routeAddress && <span className="mono">{routeAddress}</span>}
             </button>
           )}
           {active?.branch ? <span className="sh-br">branch {active.branch}</span> : null}
@@ -235,24 +237,33 @@ export default function SessionMain({
         </div>
       </div>
 
-      {/*
-        出口断了 —— 挂在终端正上方，跟终端同宽，不可能看不见。
+      {route?.changed && active && (
+        <div className="drift" role="status">
+          <div className="drift-t">
+            <b>{tr("会话仍使用启动时的配置", "This session still uses its launch settings")}</b>
+            <span>{[routeLabel, routeAddress].filter(Boolean).join(" · ")}</span>
+          </div>
+          {route.managedCli && <button className="btn ghost sm" onClick={() => onRestart(active.id)}>
+            {tr("按当前配置重启", "Restart with current settings")}
+          </button>}
+        </div>
+      )}
 
-        不是 toast：这件事必须一直杵在那儿直到修好。一闪而过的提示反而危险，
-        因为它会让人以为“已经被拦住了”，而实际上 claude 已经带着本地 IP 在发请求。
-      */}
-      {drift && shAcct && (
+      {drift && shAcct && !route?.changed && (
         <div className="drift" role="alert">
           <IconWarning size={14} />
           <div className="drift-t">
-            <b>{tr("出口已经断开", "The exit is down")}</b>
+            <b>{tr("代理端口无法连接", "The proxy port is unreachable")}</b>
             <span>
               {tr(
-                `环境「${shAcct.label}」的代理 ${drift.route} 连不上了。这个会话里的请求现在会直接走本机宽带 —— 账号那边看到的是异地登录，这是封号的典型形态。`,
-                `“${shAcct.label}” cannot reach its proxy ${drift.route}. Requests in this session now go out on this Mac's own connection — the account sees a foreign sign-in, which is the classic ban pattern.`,
+                `环境「${shAcct.label}」的代理 ${drift.route} 当前不可达，会话出口无法确认。修复代理后再继续发送请求。`,
+                `The proxy ${drift.route} for “${shAcct.label}” is unreachable and the session exit is unverified. Restore the proxy before sending more requests.`,
               )}
             </span>
           </div>
+          {active && <button className="btn ghost sm" onClick={() => onRequestClose(active.id)}>
+            {tr("关闭会话", "Close session")}
+          </button>}
           <button className="btn ghost sm" onClick={() => onEditNetwork(shAcct.id)}>
             {tr("去修出口", "Fix the exit")}
           </button>
@@ -300,17 +311,30 @@ export default function SessionMain({
 
       <div className="tw">
         <div className="tw-bar">
-          <div className="tw-tabs">
+          <div className="tw-tabs" role="tablist" aria-label={tr("会话标签", "Session tabs")}>
             {windows.map((w) => {
               const acc = accountById.get(w.accountId);
               return (
                 <div
                   key={w.id}
+                  ref={(el) => { if (el) tabRefs.current.set(w.id, el); else tabRefs.current.delete(w.id); }}
                   role="tab"
                   aria-selected={active?.id === w.id}
-                  tabIndex={0}
+                  tabIndex={active?.id === w.id ? 0 : -1}
                   className={`tw-tab${active?.id === w.id ? " on" : ""}`}
                   onClick={() => onSelect(w.id)}
+                  onKeyDown={(e) => {
+                    if (e.target !== e.currentTarget) return;
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      onSelect(w.id);
+                    } else if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+                      e.preventDefault();
+                      const i = windows.findIndex((item) => item.id === w.id);
+                      const step = e.key === "ArrowLeft" ? -1 : 1;
+                      tabRefs.current.get(windows[(i + step + windows.length) % windows.length].id)?.focus();
+                    }
+                  }}
                   onDoubleClick={() => setRenaming(w.id)}
                   onAuxClick={(e) => {
                     // 中键关闭，浏览器页签的老习惯
@@ -368,7 +392,6 @@ export default function SessionMain({
               <IconPlus />
             </button>
           </div>
-          {/* 设计稿 685：右侧只放分支 · 配置目录 · 出口 · 路径，都是等宽小字 */}
           <span className="tw-meta">
             {active?.branch ? `${active.branch} · ` : ""}
             {active ? accountById.get(active.accountId)?.configDir : ""}
@@ -388,7 +411,7 @@ export default function SessionMain({
             <>
               {windows.map((w) => {
                 const acc = accountById.get(w.accountId);
-                if (!acc) return null;
+                if (!acc || (w.id !== active?.id && !runningTerms.has(w.id))) return null;
                 return (
                   <TerminalView
                     key={w.id}
@@ -403,6 +426,13 @@ export default function SessionMain({
                     themeId={termState.terminalTheme ?? "auto"}
                     lineHeight={Math.min(termState.terminalLineHeight ?? 1.2, 1.4)}
                     padding={termPad}
+                    onCloneComplete={onCloneComplete}
+                    getApprovedRoute={getApprovedRoute}
+                    onLaunchAttemptEnd={onLaunchAttemptEnd}
+                    onRetryRequested={onRetryRequested}
+                    onEditNetwork={() => onEditNetwork(w.accountId)}
+                    onOpenShell={() => onOpenShell(w)}
+                    onGoHome={onGoHome}
                     onInputSubmit={(_line, hits, secrets) => noteInput(w.id, hits, secrets)}
                   />
                 );

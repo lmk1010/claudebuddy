@@ -16,8 +16,7 @@
  *   if (!(await askDetect({ ... }))) return;   // 用户拒绝
  *
  * 由一个 <DetectGate /> 组件挂在根部渲染弹窗；这里只负责排队与解析 Promise。
- * 同一时刻只问一次：多个入口同时发起检测时合并成一个询问，
- * 要么都放行、要么都拒绝 —— 连着弹三次同一个问题只会让人乱点。
+ * 不同检测依次确认，各自使用独立的确认结果。
  */
 
 export type DetectAsk = {
@@ -27,19 +26,20 @@ export type DetectAsk = {
   exposes: string;
   /** 为什么需要它 —— 让用户能判断值不值得 */
   why: string;
-  /** 一次性的口令，同一次询问里多个调用方共享 */
-  key?: string;
 };
 
+export type ActiveAsk = DetectAsk & { id: number };
+
 type Pending = {
-  ask: DetectAsk;
+  ask: ActiveAsk;
   resolve: (v: boolean) => void;
 };
 
 /** 当前正在问的，以及后面排队的 */
 let pending: Pending | null = null;
 const queue: Pending[] = [];
-const watchers = new Set<(a: DetectAsk | null) => void>();
+const watchers = new Set<(a: ActiveAsk | null) => void>();
+let nextId = 0;
 
 function emit() {
   // 对外只给询问内容，不把 resolve 这种内部结构泄露给界面
@@ -58,7 +58,7 @@ function next() {
  * 用户看到的可能只是其中一件，却把另一件也放行了。那这个确认就形同虚设。
  * 排队依次问，每件都看得清。
  */
-export function subscribeDetect(f: (a: DetectAsk | null) => void) {
+export function subscribeDetect(f: (a: ActiveAsk | null) => void) {
   watchers.add(f);
   f(pending ? pending.ask : null);
   return () => {
@@ -67,9 +67,9 @@ export function subscribeDetect(f: (a: DetectAsk | null) => void) {
 }
 
 /** 用户做了选择（由弹窗调用） */
-export function resolveDetect(allow: boolean) {
+export function resolveDetect(id: number, allow: boolean) {
   const p = pending;
-  if (!p) return;
+  if (!p || p.ask.id !== id) return;
   next();
   p.resolve(allow);
 }
@@ -82,7 +82,7 @@ export function resolveDetect(allow: boolean) {
  */
 export function askDetect(ask: DetectAsk): Promise<boolean> {
   return new Promise((resolve) => {
-    const item: Pending = { ask, resolve };
+    const item: Pending = { ask: { ...ask, id: ++nextId }, resolve };
     if (pending) queue.push(item);
     else {
       pending = item;

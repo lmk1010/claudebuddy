@@ -79,7 +79,7 @@ export default function LoginButton({
     }
     // 配了独立代理的环境：外部浏览器走的是它自己的网络，说一声
     if (account.proxy.protocol !== "none") {
-      items.push("sep", { label: tr("网页走浏览器自己的网络，不走这个环境的代理", "The page uses the browser's own network, not this environment's proxy"), disabled: true, run: () => {} });
+      items.push("sep", { label: tr("授权页使用浏览器自己的网络设置", "The authorization page uses the browser's network settings"), disabled: true, run: () => {} });
     }
     // 菜单右缘对齐 ▾ 按钮（按钮多在行尾，从左缘展开会顶出屏幕）
     menu.open({ clientX: r.right - 280, clientY: r.bottom + 6, preventDefault: () => {}, stopPropagation: () => {} }, items, tr("用哪个浏览器授权", "Browser for authorization"));
@@ -91,7 +91,7 @@ export default function LoginButton({
         className={`btn${primary ? " pri" : ""} lgb-main`}
         onClick={() => onLogin(cur)}
         disabled={busy || waiting}
-        title={tr(`用「${curLabel}」打开授权页`, `Open the authorization page in ${curLabel}`)}
+        title={tr(`用「${curLabel}」打开授权页。网页使用浏览器的网络设置。`, `Open in ${curLabel}. The authorization page uses the browser's network settings.`)}
       >
         <IconKey />
         {busy ? tr("启动中…", "Starting…") : waiting ? tr("等待授权…", "Waiting for approval…") : label}

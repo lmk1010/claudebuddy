@@ -10,28 +10,18 @@ import ExitSubscribe from "./ExitSubscribe";
 import { IconCheck, IconCopy, IconRefresh } from "./iconAliases";
 import { tr } from "../lib/i18n";
 
-/**
- * 首次引导 —— 三步。
- *
- *   1 检查电脑    装没装 Claude Code
- *   2 建环境 + 登录  设备码、终端画像由软件自动分配，用户只需要起名字、点登录
- *   3 网络出口    默认自动探测本机代理；手动配置收进一个二级入口
- *
- * 设计原则：
- *   · 用户不需要理解 TERM/LANG/TZ、userID/machineID —— 这些软件自己生成
- *   · 需要用户决策的只有两件：叫什么名字、用哪个代理
- *   · 一屏只做一件事，长的、可选的、进阶的都收起来
- */
-
 const TITLE: Record<number, string> = {
   get 1() {
     return tr("先检查一下", "Quick check");
   },
   get 2() {
-    return tr("建环境并登录", "Create an environment and sign in");
+    return tr("选择或创建环境", "Choose or create an environment");
   },
   get 3() {
     return tr("设置网络出口", "Set up network exit");
+  },
+  get 4() {
+    return tr("登录 Claude", "Sign in to Claude");
   },
 };
 
@@ -40,10 +30,13 @@ const STEP_NAME: Record<number, string> = {
     return tr("检查电脑", "Check your Mac");
   },
   get 2() {
-    return tr("建环境 + 登录", "Environment + sign in");
+    return tr("环境", "Environment");
   },
   get 3() {
     return tr("网络出口", "Network exit");
+  },
+  get 4() {
+    return tr("登录 Claude", "Sign in to Claude");
   },
 };
 
@@ -55,10 +48,10 @@ interface Props {
   accounts: Account[];
   status: Record<string, AccountStatusSnapshot>;
   activeAccount: Account | null;
+  exits: Exit[];
   loginTermId: string | null;
   busy: boolean;
   proxyCandidates: ProxyCandidate[] | null;
-  directIp: string | null;
   scanningProxy: boolean;
   exitIp: Record<string, string | null>;
   onRunCheckup: () => void;
@@ -69,6 +62,7 @@ interface Props {
   onCreateAccount: (label: string) => Account;
   onSelectAccount: (id: string) => void;
   onLogin: (id: string, browser?: string) => void;
+  onCancelLogin: (id: string) => void;
   onScanProxy: () => void;
   onSetProxy: (id: string, proxy: Account["proxy"]) => void;
   onCheckExit: (id: string) => void;
@@ -83,27 +77,24 @@ export default function Onboarding(p: Props) {
   const [step, setStep] = useState(1);
   const [showInstall, setShowInstall] = useState(false);
   const [showManualProxy, setShowManualProxy] = useState(false);
-  const [installing, setInstalling] = useState(false);
   const [scanned, setScanned] = useState<ScannedDir[] | null>(null);
   const [openScan, setOpenScan] = useState(false);
+  const [scanError, setScanError] = useState<string | null>(null);
   const [newLabel, setNewLabel] = useState("");
   const [manual, setManual] = useState({ host: "", port: "" });
-  /**
-   * 第 3 步先选"走哪条路"，再给那一条路上的内容。
-   *
-   * 之前这一步上来就是"探测到的代理 + 直连"，等于默认替用户选了
-   * 「用你自己的代理」—— 而多数人第一次用的时候并没有配好代理。
-   * 现在三种方式平权摆出来，默认落在直连（一定可用）。
-   */
   const [obMode, setObMode] = useState<ProxyMode>("direct");
   const [subPick, setSubPick] = useState<{ subId: string; node: string; label: string } | null>(null);
   const [obErr, setObErr] = useState<string | null>(null);
   const [obStarting, setObStarting] = useState(false);
+  const [checkingRoute, setCheckingRoute] = useState(false);
 
   const st = p.activeAccount ? p.status[p.activeAccount.id] : undefined;
   const loggedIn = st?.auth === "signedIn";
   const px = p.activeAccount?.proxy;
-  const hasProxy = Boolean(px && px.protocol !== "none");
+  const hasProxy = Boolean(px && px.protocol !== "none" && px.host && px.port);
+  const managed = hasProxy && p.exits.some((exit) => exit.id === p.activeAccount?.exitId && exit.managed);
+  const currentMode = managed ? "managed" : hasProxy ? "own" : "direct";
+  const routeReady = obMode === "direct" || currentMode === obMode;
   const ip = p.activeAccount ? p.exitIp[p.activeAccount.id] : null;
   const blocked = !p.checkup?.ok;
 
@@ -134,6 +125,8 @@ export default function Onboarding(p: Props) {
         managed: { subId: subPick.subId, node: subPick.node },
       });
       setSubPick(null);
+    } catch (error) {
+      setObErr(String(error));
     } finally {
       setObStarting(false);
     }
@@ -144,13 +137,29 @@ export default function Onboarding(p: Props) {
     if (showInstall && !blocked && p.checkup) setShowInstall(false);
   }, [showInstall, blocked, p.checkup]);
 
-  // 进第 3 步自动扫一次代理 —— 大多数人什么都不用填
-  useEffect(() => {
-    if (step === 3 && !p.proxyCandidates && !p.scanningProxy) {
-      const t = setTimeout(() => p.onScanProxy(), 250);
-      return () => clearTimeout(t);
+  const continueWithRoute = async () => {
+    const account = p.activeAccount;
+    if (!account || !routeReady) return;
+    setObErr(null);
+    if (obMode === "direct") {
+      if (hasProxy || account.enforceProxy) p.onSetProxy(account.id, { protocol: "none", host: "", port: 0 });
+      setStep(4);
+      return;
     }
-  }, [step, p.proxyCandidates, p.scanningProxy, p.onScanProxy]);
+    setCheckingRoute(true);
+    try {
+      const { open } = await window.claudeBuddy.portOpen({ host: account.proxy.host, port: account.proxy.port });
+      if (!open) {
+        setObErr(tr("代理端口无法连接。请启动代理或检查地址和端口，再重试。", "The proxy port is unreachable. Start the proxy or check the address and port, then try again."));
+        return;
+      }
+      setStep(4);
+    } catch (error) {
+      setObErr(String(error));
+    } finally {
+      setCheckingRoute(false);
+    }
+  };
 
   // ── 安装屏（只讲安装） ──
   if (showInstall) {
@@ -172,13 +181,10 @@ export default function Onboarding(p: Props) {
               <small>{tr("运行官方命令，不用开终端", "Runs the official command, no Terminal needed")}</small>
               <button
                 className="btn pri"
-                onClick={() => {
-                  setInstalling(true);
-                  p.onInstall();
-                }}
-                disabled={installing || p.installing}
+                onClick={p.onInstall}
+                disabled={p.installing}
               >
-                {installing || p.installing ? tr("正在安装…", "Installing…") : tr("一键安装", "Install")}
+                {p.installing ? tr("正在安装…", "Installing…") : tr("一键安装", "Install")}
               </button>
             </div>
 
@@ -200,7 +206,7 @@ export default function Onboarding(p: Props) {
             </div>
           </div>
 
-          {(installing || p.installing) && (
+          {(p.installing) && (
             <div className="inst-progress">
               <span className="spinner" />
               <span>{tr("正在下载，网速慢要等一两分钟", "Downloading. This can take a minute or two on a slow connection")}</span>
@@ -238,7 +244,7 @@ export default function Onboarding(p: Props) {
         <h1>{TITLE[step]}</h1>
 
         <div className="ob-steps">
-          {[1, 2, 3].map((n) => (
+          {[1, 2, 3, 4].map((n) => (
             <span key={n} className={`ob-dot${step === n ? " on" : ""}${step > n ? " done" : ""}`}>
               {step > n ? <Tick /> : n}
             </span>
@@ -332,8 +338,14 @@ export default function Onboarding(p: Props) {
             <button
               className="ob-alt"
               onClick={async () => {
-                setOpenScan((v) => !v);
-                if (!scanned) setScanned(await p.onOpenFolderScan());
+                setOpenScan(!openScan);
+                if (openScan || scanned) return;
+                setScanError(null);
+                try {
+                  setScanned(await p.onOpenFolderScan());
+                } catch {
+                  setScanError(tr("读取已有环境失败。收起后重新打开可重试。", "Couldn't read existing environments. Close and reopen this section to retry."));
+                }
               }}
             >
               <span>{tr("或者，用电脑上已有的", "Or use one already on this Mac")}</span>
@@ -342,7 +354,9 @@ export default function Onboarding(p: Props) {
 
             {openScan && (
               <div className="ob-scan">
-                {!scanned ? (
+                {scanError ? (
+                  <div className="xp-err" role="alert">{scanError}</div>
+                ) : !scanned ? (
                   <div className="in-cap">{tr("扫描中…", "Scanning…")}</div>
                 ) : scanned.length === 0 ? (
                   <div className="in-cap">{tr("没找到已有环境。", "No existing environments found.")}</div>
@@ -396,6 +410,214 @@ export default function Onboarding(p: Props) {
               </>
             )}
 
+
+          </>
+        )}
+
+        {/* ═══ 3 网络出口 ═══ */}
+        {step === 3 && p.activeAccount && (
+          <>
+            <p>
+              {tr(
+                "这个环境走哪条路出去？三种方式都能用，之后在环境设置里随时能换。",
+                "How should this environment go out? All three work, and you can switch later in the environment settings.",
+              )}
+            </p>
+
+            {/* 三种方式 —— 和「网络出口」页上的是同一套概念、同一套配色 */}
+            <div className="pm-cards ob-modes">
+              {PROXY_MODES.map((m) => {
+                const on = obMode === m.id;
+                return (
+                  <button
+                    key={m.id}
+                    className={`pm-card${on ? " on" : ""}`}
+                    disabled={obStarting || checkingRoute}
+                    onClick={() => {
+                      setObErr(null);
+                      setObMode(m.id);
+                    }}
+                    data-mode={m.id}
+                  >
+                    <span className="pm-t">
+                      <b>{tr(m.zh, m.en)}</b>
+                      {m.id === "managed" && <em>{tr("推荐", "Recommended")}</em>}
+                      {on && (
+                        <span className="pm-on">
+                          <IconCheck size={11} />
+                        </span>
+                      )}
+                    </span>
+                    <small>{tr(m.dzh, m.den)}</small>
+                  </button>
+                );
+              })}
+            </div>
+
+            {obMode === "managed" && (
+              <div className="ob-flow">
+                <ExitSubscribe selected={subPick} onPick={setSubPick} />
+                <button
+                  className="btn pri ob-go"
+                  disabled={!subPick || obStarting || checkingRoute}
+                  onClick={() => void createManagedInOb()}
+                >
+                  <IconCheck size={11} />
+                  {obStarting ? tr("启动中…", "Starting…") : tr("创建这个出口", "Create this exit")}
+                </button>
+              </div>
+            )}
+
+            {obMode === "own" && (
+              <>
+                <button className="btn ghost" disabled={p.scanningProxy || checkingRoute} onClick={p.onScanProxy}>
+                  {p.scanningProxy ? tr("检测中…", "Checking…") : tr("检测本机代理", "Find local proxies")}
+                </button>
+                {p.scanningProxy && !p.proxyCandidates ? (
+                  <div className="ob-wait" style={{ marginTop: 8 }}>
+                    <span className="spinner" />
+                    {tr("正在检测本机代理…", "Detecting local proxies…")}
+                  </div>
+                ) : (
+                  <div className="proxy-list">
+                    {(p.proxyCandidates ?? [])
+                      .filter((c) => c.ok && !(managed && c.host === px?.host && c.port === px.port))
+                      .map((c) => {
+                        const used = hasProxy && px!.host === c.host && px!.port === c.port && px!.protocol === c.protocol;
+                        return (
+                          <button
+                            key={`${c.host}:${c.port}`}
+                            className={`proxy-item${used ? " used" : ""}`}
+                            disabled={checkingRoute}
+                            onClick={() => {
+                              if (used) return;
+                              setObErr(null);
+                              p.onSetProxy(p.activeAccount!.id, {
+                                protocol: c.protocol,
+                                host: c.host,
+                                port: c.port,
+                                noProxy: "localhost,127.0.0.1,::1",
+                              });
+                            }}
+                          >
+                            <span className="proxy-dot ok" />
+                            <span className="proxy-item-main">
+                              <b className="mono">
+                                {c.protocol}://{c.host}:{c.port}
+                              </b>
+                              <small>
+                                {c.label}
+                                {c.ip ? tr(` · 出口 ${c.ip}`, ` · Exit ${c.ip}`) : ""}
+                              </small>
+                            </span>
+                            {used ? <span className="proxy-used">{tr("使用中", "In use")}</span> : null}
+                          </button>
+                        );
+                      })}
+
+                    {p.proxyCandidates && !p.proxyCandidates.some((c) => c.ok) && !p.scanningProxy && (
+                      <div className="in-cap" style={{ padding: "8px 2px" }}>
+                        {tr(
+                          "没找到能用的代理。如果有代理地址，点下面手动填。",
+                          "No working proxy found. If you have a proxy address, enter it manually below.",
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* 手动配置收进二级，不占主界面 */}
+                {!showManualProxy ? (
+                  <button className="ob-alt" onClick={() => setShowManualProxy(true)}>
+                    <span>{tr("手动填代理地址", "Enter proxy address manually")}</span>
+                    <span className="ob-alt-go">→</span>
+                  </button>
+                ) : (
+                  <div className="manual-proxy">
+                    <div className="ob-row">
+                      <input
+                        className="ob-input"
+                        placeholder="127.0.0.1"
+                        value={manual.host}
+                        onChange={(e) => setManual({ ...manual, host: e.target.value })}
+                      />
+                      <input
+                        className="ob-input ob-port"
+                        placeholder={tr("端口", "Port")}
+                        value={manual.port}
+                        onChange={(e) =>
+                          setManual({ ...manual, port: e.target.value.replace(/\D/g, "") })
+                        }
+                      />
+                      <button
+                        className="btn"
+                        disabled={checkingRoute || !manual.host.trim() || Number(manual.port) < 1 || Number(manual.port) > 65535}
+                        onClick={() => {
+                          setObErr(null);
+                          p.onSetProxy(p.activeAccount!.id, {
+                            protocol: "http",
+                            host: manual.host.trim(),
+                            port: Number(manual.port),
+                            noProxy: "localhost,127.0.0.1,::1",
+                          });
+                          setManual({ host: "", port: "" });
+                          setShowManualProxy(false);
+                        }}
+                      >
+                        {tr("用这个", "Use this")}
+                      </button>
+                    </div>
+                    <div className="in-cap">
+                      {tr(
+                        "端口不知道的话，在代理软件设置里看「HTTP 代理端口」。",
+                        "Not sure about the port? Check “HTTP proxy port” in your proxy app's settings.",
+                      )}
+                    </div>
+                  </div>
+                )}
+              </>
+            )}
+
+            {obMode === "direct" && (
+              <div className="ob-note">
+                {tr(
+                  "直连使用系统路由。VPN 或 TUN 仍可能接管流量，能访问 IPv6 的服务也可能看到你的 IPv6 出口。",
+                  "Direct uses the system route. VPN or TUN may still handle traffic, and IPv6-capable services may see your IPv6 exit.",
+                )}
+              </div>
+            )}
+
+            {obErr && <div className="xp-err" role="alert">{obErr}</div>}
+            {!routeReady && <p className="in-cap">{obMode === "managed"
+              ? tr("请选择节点并创建托管出口，再继续。", "Select a node and create the managed exit to continue.")
+              : tr("请选择检测到的代理，或手动填写地址。", "Choose a detected proxy or enter its address manually.")}</p>}
+            {currentMode === obMode && (!p.activeAccount.enforceProxy || hasProxy) && (
+                <div className="proxy-current">
+                <span>{tr("这个环境的出口", "This environment's exit")}</span>
+                <b className="mono">
+                  {hasProxy ? `${px!.protocol}://${px!.host}:${px!.port}` : tr("直连", "Direct")}
+                </b>
+                {ip ? (
+                  <span className="proxy-ip">
+                    <Tick /> {ip}
+                    <IpBadge ip={ip} compact />
+                  </span>
+                ) : (
+                  <button className="proxy-check" onClick={() => p.onCheckExit(p.activeAccount!.id)}>
+                    {tr("测一下", "Test")}
+                  </button>
+                )}
+              </div>
+            )}
+          </>
+        )}
+
+        {step === 4 && (
+          <>
+            <p>{tr(
+              "授权页面使用所选浏览器的网络设置。需要使用特定出口时，请先确认浏览器的网络设置，再打开授权页。",
+              "The authorization page uses the selected browser's network settings. Check those settings before opening the page if you need a specific route.",
+            )}</p>
             {p.activeAccount && (
               <>
                 {loggedIn ? (
@@ -420,223 +642,23 @@ export default function Onboarding(p: Props) {
                   </div>
                 )}
 
-                {p.loginTermId && <LoginConsole termId={p.loginTermId} signedIn={loggedIn} />}
+                {p.loginTermId && (
+                  <>
+                    <LoginConsole termId={p.loginTermId} signedIn={loggedIn} />
+                    <button className="btn ghost" onClick={() => p.onCancelLogin(p.activeAccount!.id)}>
+                      {tr("取消登录", "Cancel sign-in")}
+                    </button>
+                  </>
+                )}
               </>
             )}
-          </>
-        )}
-
-        {/* ═══ 3 网络出口 ═══ */}
-        {step === 3 && p.activeAccount && (
-          <>
-            <p>
-              {tr(
-                "这个环境走哪条路出去？三种方式都能用，之后在环境设置里随时能换。",
-                "How should this environment go out? All three work, and you can switch later in the environment settings.",
-              )}
-            </p>
-
-            {/* 三种方式 —— 和「网络出口」页上的是同一套概念、同一套配色 */}
-            <div className="pm-cards ob-modes">
-              {PROXY_MODES.map((m) => {
-                const on = obMode === m.id;
-                return (
-                  <button
-                    key={m.id}
-                    className={`pm-card${on ? " on" : ""}`}
-                    onClick={() => setObMode(m.id)}
-                    data-mode={m.id}
-                  >
-                    <span className="pm-t">
-                      <b>{tr(m.zh, m.en)}</b>
-                      {m.id === "managed" && <em>{tr("推荐", "Recommended")}</em>}
-                      {on && (
-                        <span className="pm-on">
-                          <IconCheck size={11} />
-                        </span>
-                      )}
-                    </span>
-                    <small>{tr(m.dzh, m.den)}</small>
-                  </button>
-                );
-              })}
-            </div>
-
-            {obMode === "managed" && (
-              <div className="ob-flow">
-                <ExitSubscribe selected={subPick} onPick={setSubPick} />
-                {obErr && <div className="xp-err">{obErr}</div>}
-                <button
-                  className="btn pri ob-go"
-                  disabled={!subPick || obStarting}
-                  onClick={() => void createManagedInOb()}
-                >
-                  <IconCheck size={11} />
-                  {obStarting ? tr("启动中…", "Starting…") : tr("创建这个出口", "Create this exit")}
-                </button>
-              </div>
-            )}
-
-            {obMode === "own" && (
-              <>
-                {p.scanningProxy && !p.proxyCandidates ? (
-              <div className="ob-wait" style={{ marginTop: 8 }}>
-                <span className="spinner" />
-                {tr("正在检测本机代理…", "Detecting local proxies…")}
-              </div>
-            ) : (
-              <div className="proxy-list">
-                {/* 直连始终是一个选项 */}
-                <button
-                  className={`proxy-item${!hasProxy ? " used" : ""}`}
-                  onClick={() => p.onSetProxy(p.activeAccount!.id, { protocol: "none", host: "", port: 0 })}
-                >
-                  <span className="proxy-dot ok" />
-                  <span className="proxy-item-main">
-                    <b>{tr("不用代理", "No proxy")}</b>
-                    <small>
-                      {tr("本机出口", "Local exit")} {p.directIp ?? tr("读不到", "Unavailable")}
-                    </small>
-                    {p.directIp && (
-                      <small>
-                        <IpBadge ip={p.directIp} compact />
-                      </small>
-                    )}
-                  </span>
-                  {!hasProxy ? <span className="proxy-used">{tr("使用中", "In use")}</span> : null}
-                </button>
-
-                {(p.proxyCandidates ?? [])
-                  .filter((c) => c.ok)
-                  .map((c) => {
-                    const used = hasProxy && px!.host === c.host && px!.port === c.port;
-                    return (
-                      <button
-                        key={`${c.host}:${c.port}`}
-                        className={`proxy-item${used ? " used" : ""}`}
-                        onClick={() =>
-                          p.onSetProxy(p.activeAccount!.id, {
-                            protocol: c.protocol,
-                            host: c.host,
-                            port: c.port,
-                            noProxy: "localhost,127.0.0.1,::1",
-                          })
-                        }
-                      >
-                        <span className="proxy-dot ok" />
-                        <span className="proxy-item-main">
-                          <b className="mono">
-                            {c.protocol}://{c.host}:{c.port}
-                          </b>
-                          <small>
-                            {c.label}
-                            {c.ip ? tr(` · 出口 ${c.ip}`, ` · Exit ${c.ip}`) : ""}
-                          </small>
-                          {c.ip && (
-                            <small>
-                              <IpBadge ip={c.ip} compact />
-                            </small>
-                          )}
-                        </span>
-                        {used ? <span className="proxy-used">{tr("使用中", "In use")}</span> : null}
-                      </button>
-                    );
-                  })}
-
-                {(p.proxyCandidates ?? []).filter((c) => c.ok).length === 0 && !p.scanningProxy && (
-                  <div className="in-cap" style={{ padding: "8px 2px" }}>
-                    {tr(
-                      "没找到能用的代理。如果有代理地址，点下面手动填。",
-                      "No working proxy found. If you have a proxy address, enter it manually below.",
-                    )}
-                  </div>
-                )}
-              </div>
-            )}
-
-            {/* 手动配置收进二级，不占主界面 */}
-            {!showManualProxy ? (
-              <button className="ob-alt" onClick={() => setShowManualProxy(true)}>
-                <span>{tr("手动填代理地址", "Enter proxy address manually")}</span>
-                <span className="ob-alt-go">→</span>
-              </button>
-            ) : (
-              <div className="manual-proxy">
-                <div className="ob-row">
-                  <input
-                    className="ob-input"
-                    placeholder="127.0.0.1"
-                    value={manual.host}
-                    onChange={(e) => setManual({ ...manual, host: e.target.value })}
-                  />
-                  <input
-                    className="ob-input ob-port"
-                    placeholder={tr("端口", "Port")}
-                    value={manual.port}
-                    onChange={(e) =>
-                      setManual({ ...manual, port: e.target.value.replace(/\D/g, "") })
-                    }
-                  />
-                  <button
-                    className="btn"
-                    disabled={!manual.host || !manual.port}
-                    onClick={() => {
-                      p.onSetProxy(p.activeAccount!.id, {
-                        protocol: "http",
-                        host: manual.host.trim(),
-                        port: Number(manual.port),
-                        noProxy: "localhost,127.0.0.1,::1",
-                      });
-                      setManual({ host: "", port: "" });
-                      setShowManualProxy(false);
-                    }}
-                  >
-                    {tr("用这个", "Use this")}
-                  </button>
-                </div>
-                <div className="in-cap">
-                  {tr(
-                    "端口不知道的话，在代理软件设置里看「HTTP 代理端口」。",
-                    "Not sure about the port? Check “HTTP proxy port” in your proxy app's settings.",
-                  )}
-                </div>
-              </div>
-            )}
-              </>
-            )}
-
-            {obMode === "direct" && (
-              <div className="ob-note">
-                {tr(
-                  "就用这台电脑当前的网络，不经过任何代理。之后想换，在环境设置里随时能改。",
-                  "Use this Mac's own network, no proxy. You can change this anytime in the environment settings.",
-                )}
-              </div>
-            )}
-
-            <div className="proxy-current">
-              <span>{tr("这个环境的出口", "This environment's exit")}</span>
-              <b className="mono">
-                {hasProxy ? `${px!.protocol}://${px!.host}:${px!.port}` : tr("直连", "Direct")}
-              </b>
-              {ip ? (
-                <span className="proxy-ip">
-                  <Tick /> {ip}
-                  <IpBadge ip={ip} compact />
-                </span>
-              ) : (
-                <button className="proxy-check" onClick={() => p.onCheckExit(p.activeAccount!.id)}>
-                  {tr("测一下", "Test")}
-                </button>
-              )}
-            </div>
           </>
         )}
 
         {/* 底部导航 */}
         <div className="ob-acts" style={{ marginTop: 24 }}>
           {step > 1 && (
-            <button className="btn ghost" onClick={() => setStep(step - 1)}>
+            <button className="btn ghost" disabled={obStarting || checkingRoute || p.busy || Boolean(p.loginTermId)} onClick={() => setStep(step - 1)}>
               {tr("上一步", "Back")}
             </button>
           )}
@@ -654,19 +676,28 @@ export default function Onboarding(p: Props) {
 
           {step === 2 && (
             <button
-              className={loggedIn ? "btn pri" : "btn"}
+              className="btn pri"
               disabled={!p.activeAccount}
-              onClick={() => setStep(3)}
-              title={!loggedIn ? tr("可以先跳过，之后再登录", "You can skip and sign in later") : undefined}
+              onClick={() => {
+                setObMode(currentMode);
+                setObErr(null);
+                setStep(3);
+              }}
             >
-              {loggedIn ? tr("下一步", "Continue") : p.activeAccount ? tr("跳过登录", "Skip sign-in") : tr("先建环境", "Create an environment first")}
+              {p.activeAccount ? tr("下一步", "Continue") : tr("先建环境", "Create an environment first")}
             </button>
           )}
 
           {step === 3 && (
-            <button className="btn pri" onClick={p.onFinish}>
+            <button className="btn pri" disabled={!routeReady || obStarting || checkingRoute} onClick={() => void continueWithRoute()}>
+              {checkingRoute ? tr("正在检查端口…", "Checking proxy port…") : obMode === "direct" ? tr("使用直连并继续", "Use Direct and continue") : tr("使用此代理并继续", "Use this proxy and continue")}
+            </button>
+          )}
+
+          {step === 4 && (
+            <button className="btn pri" disabled={p.busy || Boolean(p.loginTermId)} onClick={p.onFinish}>
               <Tick />
-              {tr("开始使用", "Get started")}
+              {loggedIn ? tr("开始使用", "Get started") : tr("稍后登录，进入应用", "Sign in later and open the app")}
             </button>
           )}
         </div>

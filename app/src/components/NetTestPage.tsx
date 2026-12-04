@@ -1,22 +1,13 @@
 import { useState } from "react";
 import type { Account } from "../lib/model";
 import { proxyLabel } from "../lib/model";
-import type { IpInfo, NetTest, NetTarget } from "../lib/bridge";
-import { flag } from "./IpBadge";
+import type { NetTest, NetTarget } from "../lib/bridge";
 import Diagnose from "./Diagnose";
 import Help from "./Help";
 import { IconGlobe, IconRefresh } from "./iconAliases";
 import StatusIcon from "./StatusIcon";
 import { tr } from "../lib/i18n";
 import { askDetect } from "../lib/detect";
-
-/**
- * 网络测试 —— 专业版连通测试，单独一整页。
- *
- * 不是「通 / 不通」两个字：把 Claude Code 会连的每个域名拆成 DNS → TCP → TLS → 首字节四段计时，
- * 连测几次给均值、抖动、失败率；再看 DNS 有没有被污染、本机是不是 TUN / fake-ip、IPv6 会不会绕开代理。
- * 最上面是从这些数据里直接读出来的结论，下面是原始数字，结论可以对着数字核。
- */
 
 type Tone = "ok" | "mid" | "bad" | "info";
 type Finding = { tone: Tone; title: string; body: string };
@@ -25,19 +16,10 @@ function ms(n: number) {
   return n >= 1000 ? `${(n / 1000).toFixed(2)}s` : `${n}ms`;
 }
 
-function where(i: IpInfo | null | undefined) {
-  if (!i) return "";
-  return [flag(i.countryCode), [i.city || i.region, i.country].filter(Boolean).join(" · "), i.isp].filter(Boolean).join(" ");
-}
-
 /** 从数据里读结论。每一条都要能在下面的数字里找到依据 */
 function findings(r: NetTest): Finding[] {
   const out: Finding[] = [];
   const api = r.targets.find((t) => t.id === "api");
-  const v4 = r.route.proxy ? r.exitInfo.route : r.exitInfo.direct;
-  const v4Country = v4?.countryCode;
-  const v6 = r.exitInfo.v6;
-
   if (api && api.okCount === 0)
     out.push({
       tone: "bad",
@@ -62,27 +44,17 @@ function findings(r: NetTest): Finding[] {
       ),
     });
 
-  if (v6 && v4Country && v6.countryCode && v6.countryCode !== v4Country)
-    out.push({
-      tone: "mid",
-      title: tr("IPv6 出口跟 IPv4 不在一个地方", "IPv6 exit is in a different place than IPv4"),
-      body: tr(
-        `IPv4 从 ${where(v4)} 出去，IPv6 却是 ${where(v6)}。Claude 的域名有 IPv6 地址，程序要是走了 IPv6、代理又没接管 IPv6，就会绕开代理直连。必要时在代理软件里开启 IPv6 接管，或关掉系统 IPv6。`,
-        `IPv4 exits from ${where(v4)}, but IPv6 exits from ${where(v6)}. Claude's domains have IPv6 addresses, so if a program uses IPv6 and the proxy does not handle IPv6, traffic bypasses the proxy. If needed, enable IPv6 handling in your proxy app or turn off system IPv6.`,
-      ),
-    });
-
   if (r.dns.some((d) => d.mismatch))
     out.push({
       tone: "mid",
       title: tr("系统 DNS 跟 DoH 结果对不上", "System DNS and DoH results differ"),
-      body: tr("可能被运营商 DNS 污染。用 TUN 或让代理接管 DNS 能避开。", "Your carrier's DNS may be poisoned. Use TUN or let the proxy handle DNS to avoid it."),
+      body: tr("不同的 DNS 服务可能返回不同的 CDN 地址。可以结合连通性结果排查。", "Different DNS services may return different CDN addresses. Compare the connection results to investigate."),
     });
   if (r.dns.some((d) => d.bogus))
     out.push({
       tone: "bad",
       title: tr("域名被解析到内网地址", "Domain resolved to a private address"),
-      body: tr("典型的 DNS 劫持，Claude 的请求会发到错误的地方。", "A classic DNS hijack. Claude's requests will be sent to the wrong place."),
+      body: tr("若非预期的网络配置，请检查本机 DNS 和代理规则。", "If unexpected, check this Mac's DNS and proxy rules."),
     });
 
   if (api && api.okCount > 0) {
@@ -100,13 +72,23 @@ function findings(r: NetTest): Finding[] {
       });
   }
 
+  const incomplete = r.targets.filter((t) => t.id !== "api" && t.okCount < t.rounds);
+  if (incomplete.length) {
+    const names = incomplete.map((t) => t.host).join(", ");
+    out.push({
+      tone: "mid",
+      title: tr("部分目标探测失败", "Some probes failed"),
+      body: tr(`这些域名有超时或连接失败：${names}。`, `Probes timed out or failed to connect for: ${names}.`),
+    });
+  }
+
   if (r.local.tunLikely)
     out.push({
       tone: "info",
-      title: tr("本机流量被 TUN 接管", "Traffic on this Mac is handled by TUN"),
+      title: tr("本机可能使用 TUN", "This Mac may be using TUN"),
       body: tr(
-        "直连时到海外的 TCP 握手不到 3ms，物理上不可能 —— 说明代理软件的虚拟网卡在接管全部流量。所以「直连」其实也在走代理。",
-        "A direct TCP handshake to an overseas host took under 3ms, which is physically impossible. The proxy app's virtual adapter is taking over all traffic, so \"direct\" is actually going through a proxy too.",
+        "本次直连的 TCP 握手低于 3 ms，可能有本地网络软件处理连接。",
+        "The direct TCP handshake was under 3 ms. Local network software may be handling the connection.",
       ),
     });
   if (r.local.fakeIp)
@@ -130,44 +112,46 @@ function findings(r: NetTest): Finding[] {
   return out;
 }
 
-export default function NetTestPage({ accounts }: { accounts: Account[] }) {
-  const routes = [{ id: null as string | null, label: tr("本机直连", "Direct from this Mac"), sub: tr("不走任何环境的代理", "Bypasses every environment's proxy") }].concat(
+export default function NetTestPage({ accounts, activeAccountId, onOpenGuide }: {
+  accounts: Account[];
+  activeAccountId: string | null;
+  onOpenGuide: () => void;
+}) {
+  const routes = [{ id: null as string | null, label: tr("本机直连", "Direct from this Mac"), sub: tr("使用系统路由，可能经过 VPN 或 TUN", "Uses the system route, including any VPN or TUN") }].concat(
     accounts.map((a) => ({
       id: a.id as string | null,
       label: a.label,
       // 没配代理的环境，实际走的就是本机网络，说清楚免得以为是另一条线
-      sub: a.proxy.protocol === "none" ? tr("直连 · 跟本机一样", "Direct · same as this Mac") : proxyLabel(a.proxy),
+      sub: a.proxy.protocol === "none"
+        ? a.enforceProxy ? tr("需要配置代理", "Proxy required") : tr("直连 · 使用系统路由", "Direct · uses system routing")
+        : proxyLabel(a.proxy),
     })),
   );
-  const [route, setRoute] = useState<string | null>(null);
-  const [rounds, setRounds] = useState(4);
+  const [route, setRoute] = useState<string | null>(activeAccountId);
+  const [rounds, setRounds] = useState(2);
   const [r, setR] = useState<NetTest | null>(null);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
+  const selectedRoute = routes.find((x) => x.id === route);
 
   const run = async () => {
-    /**
-     * 先问，再发。
-     *
-     * 这个测试会对 Claude Code 实际会连的几个域名反复发请求，并查 DNS、
-     * 探 IPv6 —— 每一轮都会把本机出口 IP 报给对方。跑的轮数越多、留的记录越多，
-     * 所以得先说清。
-     */
-    const allow = await askDetect({
-      targets: ["api.anthropic.com", "claude.ai", "console.anthropic.com", "cloudflare-dns.com", "ipinfo.io"],
-      exposes: tr(
-        `本机出口 IP、DNS 查询记录，以及每个域名 ${rounds} 轮的请求时间。`,
-        `This Mac's exit IP, DNS query records, and ${rounds} rounds of request timing per domain.`,
-      ),
-      why: tr(
-        "测的是真实连接路径：每一段耗时、抖动、失败率、有没有走 IPv6。不测看不出线路哪里慢。",
-        "It measures the real path: per-stage timing, jitter, failure rate, and whether IPv6 leaks. Without it you cannot tell where the route is slow.",
-      ),
-    });
-    if (!allow) return;
+    if (!selectedRoute) return;
     setBusy(true);
     setErr(null);
     try {
+      const allow = await askDetect({
+        targets: ["api.anthropic.com", "claude.ai", "console.anthropic.com", "storage.googleapis.com", "status.claude.com", "dns.google", "cloudflare-dns.com", "api.ipify.org", "api6.ipify.org"],
+        exposes: tr(
+          "所选线路的出口 IP、请求时间和 DNS 查询域名。",
+          "The selected route's exit IP, request timing and DNS query names.",
+        ),
+        why: tr(
+          `测试「${selectedRoute.label}」的连接质量以及能否到达 IPv4、IPv6 检测站。`,
+          `Test the connection quality of “${selectedRoute.label}” and whether it reaches the IPv4 and IPv6 test sites.`,
+        ),
+      });
+      if (!allow) return;
+      setR(null);
       setR(await window.claudeBuddy.netTest(route, rounds));
     } catch (e) {
       setErr(e instanceof Error ? e.message : String(e));
@@ -178,8 +162,7 @@ export default function NetTestPage({ accounts }: { accounts: Account[] }) {
 
   const maxTotal = r ? Math.max(1, ...r.targets.map((t) => t.dns + t.tcp + t.tls + t.ttfb)) : 1;
   const api = r?.targets.find((t) => t.id === "api");
-  const exit = r ? (r.route.proxy ? r.exitInfo.route : r.exitInfo.direct) : null;
-  const exitIp = r ? (r.route.proxy ? r.exits.route : r.exits.direct) : null;
+
 
   return (
     <div className="sv nt">
@@ -188,13 +171,18 @@ export default function NetTestPage({ accounts }: { accounts: Account[] }) {
           <h1>{tr("网络测试", "Network test")}</h1>
           <p>{tr(`测 Claude Code 实际会连的 ${5} 个域名，每段耗时、抖动、失败率、DNS、IPv6 都拆开看`, `Tests the ${5} domains Claude Code actually connects to, with timing per stage, jitter, failure rate, DNS and IPv6 broken out`)}</p>
         </div>
+        <button className="btn ghost sm" onClick={onOpenGuide}>{tr("直连与 IPv6 指南", "Direct and IPv6 guide")}</button>
       </div>
 
       {/* 测什么、怎么测 */}
       <div className="nt-ctl">
         <div className="nt-routes">
           {routes.map((x) => (
-            <button key={x.id ?? "direct"} className={`nt-route${route === x.id ? " on" : ""}`} onClick={() => setRoute(x.id)}>
+            <button key={x.id ?? "direct"} className={`nt-route${route === x.id ? " on" : ""}`} disabled={busy} aria-pressed={route === x.id} onClick={() => {
+              setRoute(x.id);
+              setR(null);
+              setErr(null);
+            }}>
               <b>{x.label}</b>
               <small className="mono">{x.sub}</small>
             </button>
@@ -202,13 +190,13 @@ export default function NetTestPage({ accounts }: { accounts: Account[] }) {
         </div>
         <div className="nt-go">
           <div className="seg sm">
-            {[4, 8].map((n) => (
-              <button key={n} className={rounds === n ? "on" : ""} onClick={() => setRounds(n)}>
+            {[2, 4].map((n) => (
+              <button key={n} className={rounds === n ? "on" : ""} disabled={busy} aria-pressed={rounds === n} onClick={() => setRounds(n)}>
                 {tr(`每个测 ${n} 次`, `${n} rounds each`)}
               </button>
             ))}
           </div>
-          <button className="btn pri" onClick={() => void run()} disabled={busy}>
+          <button className="btn pri" onClick={() => void run()} disabled={busy || !selectedRoute}>
             {busy ? <span className="nr-spin" /> : <IconRefresh />}
             {busy ? tr("测试中…", "Testing…") : r ? tr("重新测试", "Test again") : tr("开始测试", "Start test")}
           </button>
@@ -221,7 +209,7 @@ export default function NetTestPage({ accounts }: { accounts: Account[] }) {
         <div className="nt-empty">
           <IconGlobe size={22} />
           <b>{tr("选一条线路，点「开始测试」", "Pick a route and click \"Start test\"")}</b>
-          <span>{tr("大约 15–40 秒。测试只发普通的 HTTPS 请求，不带任何账号凭据。", "Takes about 15 to 40 seconds. The test only sends plain HTTPS requests and carries no account credentials.")}</span>
+          <span>{tr("只测试所选线路。目标超时时会更久，检测请求不带账号凭据。", "Tests the selected route only. Timeouts can take longer. Probes carry no account credentials.")}</span>
         </div>
       )}
       {!r && busy && (
@@ -252,7 +240,7 @@ export default function NetTestPage({ accounts }: { accounts: Account[] }) {
             <Stat k={tr("API 往返", "API round trip")} v={api && api.okCount ? ms(api.total) : "—"} sub={api && api.okCount ? tr(`最快 ${ms(api.min)} · 最慢 ${ms(api.max)}`, `Fastest ${ms(api.min)} · slowest ${ms(api.max)}`) : api?.error ?? ""} />
             <Stat k={tr("抖动", "Jitter")} v={api && api.okCount ? `±${ms(api.jitter)}` : "—"} sub={tr("相邻两次的差，越小越稳", "Difference between consecutive runs; smaller is steadier")} />
             <Stat k={tr("失败率", "Failure rate")} v={`${Math.round(r.targets.reduce((s, t) => s + t.loss, 0) / r.targets.length)}%`} sub={tr(`${r.targets.length} 个域名 × ${r.rounds} 次`, `${r.targets.length} domains × ${r.rounds} rounds`)} />
-            <Stat k={r.route.proxy ? tr("线路出口", "Route exit") : tr("直连出口", "Direct exit")} v={exitIp ?? "—"} mono sub={where(exit) || tr("查不到归属", "Location unavailable")} />
+            <Stat k={tr("线路 IPv4 出口", "Route IPv4 exit")} v={r.exits.ipv4 ?? "—"} mono sub={r.route.label} />
           </div>
 
           {/* 分阶段瀑布 */}
@@ -287,8 +275,7 @@ export default function NetTestPage({ accounts }: { accounts: Account[] }) {
               <div className="nt-sec">
                 <span>{tr("DNS 解析", "DNS resolution")}</span>
                 <Help title={tr("怎么看 DNS", "How to read DNS")}>
-                  <p>{tr("「系统」是这台电脑的 DNS 给的地址，「DoH」是走加密 DNS 拿到的干净结果。CDN 会按地区给不同地址，同网段就算一致。", "\"System\" is the address from this Mac's DNS; \"DoH\" is the clean result from encrypted DNS. CDNs hand out different addresses by region, and the same subnet counts as a match.")}</p>
-                  <p>{tr("198.18.x.x 是代理软件 fake-ip 模式的假地址，正常；解析到 10.x / 192.168.x 这种内网地址才是被劫持。", "198.18.x.x is the fake address from a proxy app's fake-ip mode and is normal. Resolving to a private address such as 10.x or 192.168.x means hijacking.")}</p>
+                  <p>{tr("直连测试会比较本机系统 DNS 和 DoH。代理测试只通过所选代理查询 DoH。CDN 可能返回不同地址。", "Direct tests compare the system DNS and DoH. Proxy tests query DoH over the selected proxy. CDN answers can vary.")}</p>
                 </Help>
               </div>
               <div className="em-card">
@@ -296,13 +283,13 @@ export default function NetTestPage({ accounts }: { accounts: Account[] }) {
                   <div className="nt-kv" key={d.host}>
                     <span className="nt-k">
                       <b>{d.host}</b>
-                      <small className="mono">{tr("系统", "System")} {d.sys.slice(0, 2).join(" · ") || tr("解析失败", "Resolution failed")}</small>
+                      <small className="mono">{tr("系统", "System")} {r.route.proxy ? tr("未测", "Not tested") : d.sys.slice(0, 2).join(" · ") || tr("解析失败", "Resolution failed")}</small>
                       <small className="mono">
                         DoH{d.dohVia ? tr(`（${d.dohVia}）`, ` (${d.dohVia})`) : ""} {d.doh ? d.doh.join(" · ") || tr("无结果", "No result") : tr("没拿到", "Unavailable")}
                       </small>
                     </span>
-                    <span className={`nr-tag ${d.bogus ? "bad" : d.mismatch ? "mid" : "ok"}`}>
-                      {d.bogus ? tr("被劫持", "Hijacked") : d.fake ? "fake-ip" : d.mismatch ? tr("不一致", "Mismatch") : tr("一致", "Match")}
+                    <span className={`nr-tag ${d.bogus || d.mismatch ? "mid" : ""}`}>
+                      {d.bogus ? tr("内网地址", "Private address") : d.fake ? "fake-ip" : !d.sys.some((ip) => ip.includes(".")) || !d.doh?.length ? tr("未比较", "Not compared") : d.mismatch ? tr("结果不同", "Different") : tr("结果接近", "Similar")}
                     </span>
                   </div>
                 ))}
@@ -333,36 +320,31 @@ export default function NetTestPage({ accounts }: { accounts: Account[] }) {
                 </div>
                 <div className="nt-kv">
                   <span className="nt-k">
-                    <b>{tr("IPv6 出口", "IPv6 exit")}</b>
-                    <small className="mono">{r.local.ipv6 ?? tr("没有 IPv6", "No IPv6")}</small>
-                    {r.exitInfo.v6 && <small>{where(r.exitInfo.v6)}</small>}
+                    <b>{tr("所选线路的 IPv6 出口", "IPv6 exit on the selected route")}</b>
+                    <small className="mono">{r.exits.ipv6 ?? tr("未测到地址", "No address observed")}</small>
                   </span>
-                  <span className={`nr-tag ${r.local.ipv6 ? (r.exitInfo.v6?.countryCode && r.exitInfo.v6.countryCode !== exit?.countryCode ? "mid" : "ok") : ""}`}>
-                    {r.local.ipv6 ? tr("有", "Yes") : tr("无", "No")}
-                  </span>
-                </div>
-                <div className="nt-kv">
-                  <span className="nt-k">
-                    <b>{tr("本机直连出口", "Direct exit of this Mac")}</b>
-                    <small className="mono">{r.exits.direct ?? tr("没拿到", "Unavailable")}</small>
-                    {r.exitInfo.direct && <small>{where(r.exitInfo.direct)}</small>}
+                  <span className={`nr-tag ${r.exits.ipv6 ? "ok" : "mid"}`}>
+                    {r.exits.ipv6 ? tr("已测得", "Observed") : tr("未验证", "Unverified")}
                   </span>
                 </div>
+                <p className="nt-foot">
+                  {tr("结果只覆盖本次请求。要比较本机出口，请单独选择「本机直连」再测。浏览器和终端工具的线路需要分别核实。", "Results cover these probes. Select Direct from this Mac and run a separate test to compare. Check browser and terminal tool routing separately.")}
+                </p>
               </div>
             </div>
           </div>
 
           <p className="nt-foot">
             {tr("线路：", "Route: ")}{r.route.label}
-            {r.route.proxy ? tr(`（${r.route.proxy.replace(/\/\/[^@]*@/, "//")}）`, ` (${r.route.proxy.replace(/\/\/[^@]*@/, "//")})`) : ""} · {tr("用时", "Took")} {(r.tookMs / 1000).toFixed(1)}s ·{" "}
-            {new Date(r.at).toLocaleTimeString(tr("zh-CN", "en-US"))} · {tr("数据全部来自真实请求（curl 计时）", "All data comes from real requests (timed with curl)")}
+            {r.route.proxy ? tr(`（${r.route.proxy}）`, ` (${r.route.proxy})`) : ""} · {tr("用时", "Took")} {(r.tookMs / 1000).toFixed(1)}s ·{" "}
+            {new Date(r.at).toLocaleTimeString(tr("zh-CN", "en-US"))}
           </p>
         </div>
       )}
 
       {/* 403 卡在哪一层 —— 原来的连通诊断，保留在最下面 */}
       <div className="nt-sec nt-sec-big">
-        <span>{tr("访问判定 · 403 卡在哪一层", "Access verdict · which layer returns 403")}</span>
+        <span>{tr("本机诊断 · 403 卡在哪一层", "Local diagnosis · which layer returns 403")}</span>
       </div>
       <Diagnose embedded />
     </div>

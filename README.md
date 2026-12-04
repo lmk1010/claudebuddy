@@ -61,20 +61,36 @@ ClaudeBuddy 把这些收进一个窗口，一个账号一个环境。
 
 <img src="docs/assets/shot-home.png" width="100%" alt="首页">
 
-**首次启动** —— 三步走完就能用，不要求先读文档
+**首次启动**依次检查电脑、选择环境、设置网络出口，最后登录 Claude。登录可稍后完成。
 
 <table>
   <tr>
     <td width="33%"><img src="docs/assets/shot-onboard-1.png" alt="检查电脑"></td>
-    <td width="33%"><img src="docs/assets/shot-onboard-2.png" alt="建环境 + 登录"></td>
+    <td width="33%"><img src="docs/assets/shot-onboard-2.png" alt="选择环境"></td>
     <td width="33%"><img src="docs/assets/shot-onboard-3.png" alt="网络出口"></td>
   </tr>
   <tr>
     <td align="center"><sub>1 · 检查电脑</sub></td>
-    <td align="center"><sub>2 · 建环境 + 登录</sub></td>
+    <td align="center"><sub>2 · 选择环境</sub></td>
     <td align="center"><sub>3 · 网络出口</sub></td>
   </tr>
 </table>
+
+#### 直连、代理与 IPv6 自查
+
+在「设置 → 使用教程」可以直接搜索问题，例如「IPv6」「代理」或「M4」。也可以从「网络」打开「直连与 IPv6 指南」。搜索只匹配应用内的问答。
+
+1. **直连**　选择「使用直连并继续」，然后登录 Claude 或稍后进入应用。直连使用系统路由，整机 VPN 或 TUN 仍可能接管流量。
+2. **自有代理**　先启动代理软件。在引导里检测本机代理，或填写软件设置里显示的 HTTP 地址和端口。端口连接失败时，核对设置后在原步骤重试。
+3. **App 托管**　选节点并创建出口，实例就绪后继续。添加和刷新远程订阅使用系统路由，也可以导入本地 YAML。如果此环境的托管出口停止，可到「网络出口」重启对应实例，再返回会话点「重试启动」。
+4. **IPv6**　在「网络测试」选中要检查的环境并确认检测。结果显示这条线路本次观测到的 IPv4、IPv6 地址。若要和系统路由比较，再单独选择「本机直连」跑一次。IPv6 显示「未验证」时，只能确认本次没有测到地址。
+5. **会话中切换出口**　会话顶部会保留启动时的线路。保存出口设置后，可点「按当前配置重启」续接已经保存的对话。
+
+早期版本可能把代理跑出的 IPv4 和本机直连跑出的 IPv6 放在一起。请用新版重新选择对应的代理环境测试。健康评分里的出口记录只反映已有测量，IPv6 请在「网络测试」单独核对。
+
+选了代理的环境会用自己的出口发起 App 内的续期和检测。授权网页走浏览器自己的网络设置。终端里手动运行的命令、插件以及忽略代理的程序，需要各自的代理配置或系统级网络策略。
+
+从 Git 克隆时，代理环境请使用 HTTPS 仓库地址。私有仓库应先配置当前环境的 Git 凭据。Claude Code 退出后，可从会话页打开单独的普通终端。
 
 **环境** —— 一个账号一个目录、一套凭据、一条出口
 
@@ -113,6 +129,8 @@ ClaudeBuddy 把这些收进一个窗口，一个账号一个环境。
 
 从 [Releases](https://github.com/lmk1010/claudebuddy/releases) 下载最新的 `.dmg`。
 
+已安装的客户端可以在「设置 → 更新」点「检查更新」。客户端通过 [应用更新清单](https://dl.mkstore.life/claudebuddy/latest-mac.yml) 获取版本，用同一版本的 ZIP 安装更新。
+
 > 未做 Apple 公证，首次打开需要右键 → 打开，或到「系统设置 → 隐私与安全性」放行。
 
 **从源码**
@@ -132,6 +150,8 @@ npm run app      # 完整应用
 cd app
 npm run dmg      # 产出 release/*.dmg
 ```
+
+发布时，将同一份签名后的 DMG 和 ZIP 上传 GitHub Release。通过 `scripts/publish-r2.sh` 将当次的安装包、更新包和清单发布到应用更新源。传给脚本的目录只应包含本次出包的产物。
 
 ## 设计上的几个决定
 

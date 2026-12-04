@@ -65,21 +65,21 @@ function fetchReport(accountId: string, key: string): Promise<NetReport> {
   const running = inflight.get(accountId);
   if (running) return running;
   const p = (async (): Promise<NetReport> => {
-    const allow = await askDetect({
-      targets: ["api.anthropic.com", "ip-api.com", "proxycheck.io", "ipinfo.io", "ipwho.is"],
-      exposes: tr(
-        "这个环境的出口 IP、城市、运营商、时区，以及请求时间。上面每个站点都会记录来源地址。",
-        "This environment's exit IP, city, carrier and time zone, plus the request time. Every site above records the source address.",
-      ),
-      why: tr(
-        "体检会告诉你 Claude 服务器看到的出口是哪个、有没有被标成代理、时区跟出口对得上不。不测就只能靠猜。",
-        "A check tells you which exit Claude's servers see, whether it is flagged as a proxy, and whether the time zone matches. Without it you are guessing.",
-      ),
-    });
-    if (!allow) {
-      return { ok: false, blocked: true, reason: tr("你取消了这次检测", "You cancelled this check") } as NetReport;
-    }
     try {
+      const allow = await askDetect({
+        targets: ["claude.ai", "api.anthropic.com", "status.claude.com", "api.ipify.org", "ifconfig.co", "ipwho.is", "proxycheck.io"],
+        exposes: tr(
+          "这个环境的出口 IP、城市、运营商、时区，以及请求时间。上面每个站点都会记录来源地址。",
+          "This environment's exit IP, city, carrier and time zone, plus the request time. Every site above records the source address.",
+        ),
+        why: tr(
+          "体检会告诉你 Claude 服务器看到的出口是哪个、有没有被标成代理、时区跟出口对得上不。不测就只能靠猜。",
+          "A check tells you which exit Claude's servers see, whether it is flagged as a proxy, and whether the time zone matches. Without it you are guessing.",
+        ),
+      });
+      if (!allow) {
+        return { ok: false, blocked: true, reason: tr("你取消了这次检测", "You cancelled this check") } as NetReport;
+      }
       const r = await window.claudeBuddy.netReport(accountId);
       cache.set(accountId, { key, at: Date.now(), r });
       listeners.forEach((f) => f());
@@ -418,7 +418,7 @@ export default function NetReportCard({
       </div>
 
       <div className="nr-foot">
-        <span>{tr("数据：", "Data: ")}claude.ai · ip-api.com · proxycheck.io{r.at ? ` · ${new Date(r.at).toLocaleTimeString(tr("zh-CN", "en-US"), { hour: "2-digit", minute: "2-digit" })}` : ""}</span>
+        <span>{tr("数据：", "Data: ")}claude.ai · ipwho.is · proxycheck.io{r.at ? ` · ${new Date(r.at).toLocaleTimeString(tr("zh-CN", "en-US"), { hour: "2-digit", minute: "2-digit" })}` : ""}</span>
         <button
           className="nr-more"
           onClick={(e) => {

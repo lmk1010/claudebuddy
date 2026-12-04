@@ -4351,6 +4351,12 @@
   background: var(--hv);
   color: var(--t1);
 }
+.sh-net .mono {
+  max-inline-size: 110px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 
 /**
  * 会话中出口断开警示条。

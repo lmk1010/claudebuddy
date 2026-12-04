@@ -373,7 +373,7 @@ async function start({ exitId, subId, node, onLog } = {}) {
   fs.closeSync(fd);
 
   proc.on("exit", (code) => {
-    running.delete(exitId);
+    if (running.get(exitId)?.proc === proc) running.delete(exitId);
     onLog?.(`实例 ${exitId} 已退出（code ${code}）`);
   });
 
@@ -450,7 +450,9 @@ function list() {
 
 function get(exitId) {
   const r = running.get(exitId);
-  return r ? { exitId, port: r.port, pid: r.pid, node: r.node, subId: r.subId } : null;
+  return r && r.proc.exitCode === null && r.proc.signalCode === null
+    ? { exitId, port: r.port, pid: r.pid, node: r.node, subId: r.subId }
+    : null;
 }
 
 /**

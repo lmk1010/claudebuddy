@@ -38,7 +38,7 @@ export default function Diagnose({ embedded }: { embedded?: boolean }) {
   /** 联网诊断：点了才跑，且先说清会连谁 */
   async function runNet() {
     const allow = await askDetect({
-      targets: ["cloudflare.com", "claude.ai", "platform.claude.com", "api.anthropic.com", "proxycheck.io"],
+      targets: ["cloudflare.com", "claude.ai", "platform.claude.com", "api.anthropic.com", "proxycheck.io", "ip-api.com"],
       exposes: tr(
         "本机直连出口 IP、请求时间，以及一条到 claude.ai 的探测请求。这些站点会记录来源地址。",
         "This Mac's direct exit IP, the request time, and one probe to claude.ai. Those sites record the source address.",
