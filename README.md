@@ -17,7 +17,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/assets/shot-home.png" width="880" alt="首页">
+  <img src="docs/assets/shot-home-v0211.png" width="880" alt="首页">
 </p>
 
 ---
@@ -39,6 +39,10 @@ ClaudeBuddy 把这些收进一个窗口，一个账号一个环境。
 
 每个账号一个独立的 `CLAUDE_CONFIG_DIR`，独立的 Keychain 凭据，独立的出口代理。切换账号不用再手打环境变量，也不会因为一个号出问题把另一个号带下水。
 
+**出口绑定**
+
+每个环境绑定自己的出口。出口不可用时请求直接失败，不会回退直连；会话运行中巡检 Claude 主进程的 TCP 连接，发现绕过代理的连接立刻提示，并记进体检。
+
 **终端**
 
 内嵌 xterm，直接跑 Claude Code。会话状态在侧栏一目了然——绿点是进程在跑，灰点是不在线。
@@ -59,7 +63,7 @@ ClaudeBuddy 把这些收进一个窗口，一个账号一个环境。
 
 **首页** —— 问候、切换环境、直接开新会话
 
-<img src="docs/assets/shot-home.png" width="100%" alt="首页">
+<img src="docs/assets/shot-home-v0211.png" width="100%" alt="首页">
 
 **首次启动**依次检查电脑、选择环境、设置网络出口，最后登录 Claude。登录可稍后完成。
 
@@ -88,7 +92,7 @@ ClaudeBuddy 把这些收进一个窗口，一个账号一个环境。
 
 早期版本可能把代理跑出的 IPv4 和本机直连跑出的 IPv6 放在一起。请用新版重新选择对应的代理环境测试。健康评分里的出口记录只反映已有测量，IPv6 请在「网络测试」单独核对。
 
-选了代理的环境会用自己的出口发起 App 内的续期和检测。授权网页走浏览器自己的网络设置。终端里手动运行的命令、插件以及忽略代理的程序，需要各自的代理配置或系统级网络策略。
+选了代理的环境会用自己的出口发起 App 内的续期和检测。登录授权页在 Chromium 系浏览器里会带上同一条出口（隐私窗口使用一次性资料目录）；Firefox、Safari 和系统默认浏览器没有等价的命令行开关。终端里读代理变量的程序会走环境出口（Node 已注入 `NODE_USE_ENV_PROXY`），`ssh`、`ping`、`dig` 这类不读代理的仍走系统网络。
 
 从 Git 克隆时，代理环境请使用 HTTPS 仓库地址。私有仓库应先配置当前环境的 Git 凭据。Claude Code 退出后，可从会话页打开单独的普通终端。
 
@@ -96,7 +100,7 @@ ClaudeBuddy 把这些收进一个窗口，一个账号一个环境。
 
 <table>
   <tr>
-    <td width="50%"><img src="docs/assets/shot-accounts.png" alt="环境"></td>
+    <td width="50%"><img src="docs/assets/shot-accounts-v0211.png" alt="环境"></td>
     <td width="50%"><img src="docs/assets/shot-sessions.png" alt="会话"></td>
   </tr>
   <tr>
@@ -105,9 +109,21 @@ ClaudeBuddy 把这些收进一个窗口，一个账号一个环境。
   </tr>
 </table>
 
+**设备指纹** —— 每个环境一套身份、画像与设备密钥
+
+<img src="docs/assets/shot-fingerprint.png" width="100%" alt="设备指纹">
+
+`userID` / `machineID` 独立且可轮换；终端类型、终端版本、语言、时区按环境配置；受信设备密钥可查看并按账号清除。请求里的归属行默认关闭，需要 Message Threads 时可在「请求画像」单独打开。
+
 **网络** —— 真发请求，按层判定 403 卡在哪
 
 <img src="docs/assets/shot-network.png" width="100%" alt="网络测试">
+
+**出口** —— 每个环境一条线，失败了直接停
+
+<img src="docs/assets/shot-network-exit.png" width="100%" alt="出口配置">
+
+出口不可用时请求直接失败，不会悄悄回退直连。会话运行中还有直连告警：发现没走环境出口的连接会立刻提示。
 
 **设置** —— 语言、外观、终端、快捷键
 
@@ -186,6 +202,7 @@ DESIGN.md            设计系统
 
 - 只在 macOS ARM64 上验证过
 - 未做 Apple 公证，首次打开可能需要手动放行
+- Firefox / Safari / 系统默认浏览器的登录授权页无法强制走环境出口
 - 账号是否被限制不在本地判断，见上文
 
 ## 社区
