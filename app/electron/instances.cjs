@@ -42,6 +42,27 @@ const PORT_BASE = 7950;
 const CTL_BASE = 8450;
 
 /**
+ * 在出口层直接拒绝的遥测域名。
+ *
+ * 环境变量能关掉绝大部分上报（CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC），
+ * 但那是「客户端愿意遵守」的一层；版本升级、开关改名、继承漏一项，都能让它失效。
+ * 出口是我们自己的 mihomo 实例，规则写死在这里就没人能绕过去 —— 这是第二道。
+ *
+ * 域名是从 2.1.322 / 2.1.346 的二进制字符串表里核对过的：
+ *   · Sentry 错误上报：o1158394.ingest.us.sentry.io（后缀 sentry.io）
+ *   · GrowthBook 特性开关：cdn.growthbook.io（后缀 growthbook.io）
+ * 事件日志与 RUM 走 api.anthropic.com 自己的路径，不能按域名拦 ——
+ * 拦了会把模型请求一起打断，那边只能靠环境变量。
+ */
+const TELEMETRY_BLOCK_RULES = [
+  "DOMAIN-SUFFIX,sentry.io,REJECT",
+  "DOMAIN-SUFFIX,ingest.us.sentry.io,REJECT",
+  "DOMAIN-SUFFIX,growthbook.io,REJECT",
+  "DOMAIN-SUFFIX,statsig.com,REJECT",
+  "DOMAIN-SUFFIX,statsigapi.net,REJECT",
+];
+
+/**
  * 跨进程锁。
  *
  * `running` 这个 Map 只在**本进程内**有效。同时开两个应用窗口（开发版 + 安装版，
@@ -290,6 +311,13 @@ function buildConfig(port, nodeBlocks, nodeName, ctlPort, secret, iface = null) 
     "proxies:",
     ...nodeBlocks,
     "rules:",
+    /**
+     * 先拦遥测，再 MATCH 到节点。
+     *
+     * 顺序不能反：mihomo 从上往下匹配，MATCH 放在前面会把后面的规则全部吃掉。
+     * REJECT 不产生上游连接，等于这些域名在这个环境里根本出不去。
+     */
+    ...TELEMETRY_BLOCK_RULES.map((rule) => `  - ${rule}`),
     `  - MATCH,${nodeName}`,
     "",
   ].join("\n");

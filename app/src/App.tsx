@@ -757,9 +757,25 @@ export default function App() {
         body: tr("这是风控状态，不等于封号。可以先换一个环境用、等它解除；要看具体原因去 claude.ai/restricted", "This is a risk-control state, not necessarily a ban. Switch to another environment and let it clear; check claude.ai/restricted for the reason"),
       });
     });
+    /**
+     * 抓到直连：这不是预测，是「已经带着外层 IP 出去了」。
+     *
+     * 风控上只要一次就足够，所以弹窗要把话说死 —— 停会话、查工具，
+     * 不能让人以为是统计提示随手关掉。
+     */
+    const offLeak = window.claudeBuddy.onSessionLeak((p) => {
+      setToast({
+        title: tr(`「${p.label || p.accountId}」有直连：${p.remote}`, `"${p.label || p.accountId}" went direct to ${p.remote}`),
+        body: tr(
+          "这条连接没有走环境出口，已经带着外层 IP 出去了。风控上只要一次就够——建议立刻停掉这个会话，检查是哪个工具绕过了代理。",
+          "This connection bypassed the environment exit and left with the outer IP. One is enough for risk control — stop this session and find which tool bypassed the proxy.",
+        ),
+      });
+    });
     return () => {
       off();
       offFlag();
+      offLeak();
     };
   }, [refreshAccount]);
 
@@ -2231,7 +2247,12 @@ export default function App() {
               update({ view: "accounts" });
               setEditor({
                 id: fix.accountId,
-                section: fix.kind === "open-network" ? "network" : "fingerprint",
+                section:
+                  fix.kind === "open-network"
+                    ? "network"
+                    : fix.kind === "open-general"
+                      ? "general"
+                      : "fingerprint",
               });
             }}
             onRelogin={() => {

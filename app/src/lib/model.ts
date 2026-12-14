@@ -297,8 +297,15 @@ export interface Account {
   exitId?: string;
   /** 要求必须先有可用出口才允许开会话 —— 没配就拦，不只是一个黄字提醒 */
   enforceProxy?: boolean;
-  /** 上次测到的出口 IP，用于发现 IP 跳变 */
-  lastExitIp?: string;
+  /**
+     * 保留请求里的归属行（x-anthropic-billing-header）。
+     *
+     * 默认不带：那行会把 cc_project / cc_prev_req / 轮次序号串成一条请求链。
+     * 只有要用 Message Threads 的环境才需要打开。
+     */
+    showAttribution?: boolean;
+    /** 上次测到的出口 IP，用于发现 IP 跳变 */
+    lastExitIp?: string;
   /** 上面那个 IP 是什么时候测的。没有它就无法判断这个值是不是过期了 */
   lastExitCheckedAt?: number;
   /** 会话里 Claude 说过「账号正在暂时风控」的时间；重新登录成功后清掉 */

@@ -36,7 +36,7 @@ function item(o) {
  * 全部输入都是外面已经量好的事实（账号列表、Desktop 探测、UDP 探测），
  * 这个函数自己不做 IO —— 这样它能被直接测，也不会因为多问一次就变慢。
  */
-function build({ accounts = [], desktop = null, leak = null } = {}) {
+function build({ accounts = [], desktop = null, leak = null, managed = [], leaks = [], keychainPresent = false } = {}) {
   const items = [];
   const label = (a) => a.label || a.configDir || a.id;
   const proxied = (a) => Boolean(a.proxy && a.proxy.protocol !== "none" && a.proxy.host);
@@ -137,6 +137,264 @@ function build({ accounts = [], desktop = null, leak = null } = {}) {
           "The CLI generates it on first launch. Nothing to rotate before that.",
         ),
         detail: noId.map(label).join("、"),
+      }),
+    );
+  }
+
+  /**
+   * 受信设备密钥。
+   *
+   * 文件那份按账号存，能精确到环境；钥匙串里是**整机一份** JSON 文档
+   * （{keys:{<账号 UUID>:…}}），只查「本机有没有」，读内容会触发系统授权框。
+   * 两处都不随 CLAUDE_CONFIG_DIR 走：轮换 userID / machineID 换不掉它。
+   */
+  const fileKeys = accounts.filter((a) => a.deviceKey && a.deviceKey.file);
+  if (fileKeys.length > 0 || keychainPresent) {
+    const detail = [
+      fileKeys.length ? fileKeys.map((a) => `${label(a)}（~/.claude/.device-keys.json）`).join("、") : null,
+      keychainPresent ? L("本机登录钥匙串里有一条记录（整机一份，按账号存放）", "one item in the login keychain (machine-wide, stored per account)") : null,
+    ]
+      .filter(Boolean)
+      .join("；");
+    items.push(
+      item({
+        key: "device-key",
+        group: "设备身份",
+        level: "warn",
+        status: "risk",
+        title: fileKeys.length
+          ? L(`${fileKeys.length} 个环境的文件里留着受信设备密钥`, `${fileKeys.length} environments keep a trusted-device key on disk`)
+          : L("本机钥匙串里有受信设备密钥记录", "The login keychain holds a trusted-device key"),
+        why: L(
+          "设备密钥按 claude.ai 账号签发，存在钥匙串（Claude Code-device-keys）和 ~/.claude/.device-keys.json，都不在配置目录里 —— 轮换 userID / machineID 换不掉它。密钥本身不含硬件信息，但它是「这台机器已经登记过」的稳定凭证：账号被重新登录、环境被重建，它都还在。要彻底重置，就在环境详情里把它一起清掉。",
+          "The device key is issued per claude.ai account and lives in the login keychain (Claude Code-device-keys) and ~/.claude/.device-keys.json, outside the config folder — rotating userID / machineID does not replace it. It holds no hardware data, but it is a stable proof that this machine was enrolled, and it survives re-login and environment rebuilds. Clear it in the environment panel for a full reset.",
+        ),
+        detail,
+        fix:
+          fileKeys.length > 0
+            ? { kind: "open-fingerprint", accountId: fileKeys[0].id }
+            : { kind: "open-general", accountId: accounts[0]?.id },
+      }),
+    );
+  }
+
+  /**
+   * 同一个 claude.ai 账号开在两个环境里。
+   *
+   * 设备码、出口、终端画像全都换过也没用：accountUuid 是账号主键，
+   * 服务端看到的是「同一个号又在另一台设备/另一条线路上用」。
+   * 而且用量、限流、风控都是按号算的，两个环境加起来更快撞上限。
+   */
+  const byAccount = new Map();
+  for (const a of accounts) {
+    if (!a.accountUuid) continue;
+    if (!byAccount.has(a.accountUuid)) byAccount.set(a.accountUuid, []);
+    byAccount.get(a.accountUuid).push(a);
+  }
+  for (const [, group] of byAccount) {
+    if (group.length < 2) continue;
+    items.push(
+      item({
+        key: `account-shared-${group[0].accountUuid.slice(0, 8)}`,
+        group: "账号",
+        level: "danger",
+        status: "risk",
+        title: L(`${group.length} 个环境登录的是同一个 Claude 账号`, `${group.length} environments use the same Claude account`),
+        why: L(
+          "accountUuid 是账号主键，换设备码、换出口、换终端画像都盖不住它。服务端看到的就是同一个号在多个环境里用 —— 用量、限流、风控也全按这一个号算。一个环境放一个号，这条线才不存在。",
+          "accountUuid is the account key; device IDs, exits and terminal profiles do not hide it. The server sees one account used in several environments, and usage, rate limits and risk checks all apply to that one account. One account per environment removes this line.",
+        ),
+        detail: group.map(label).join("、"),
+        fix: { kind: "open-general", accountId: group[1].id },
+      }),
+    );
+  }
+
+  /**
+   * 终端画像撞车。
+   *
+   * 内核、架构、用户名换不掉（都写进「改不了」那一档了），
+   * 但 TERM / TERM_PROGRAM / LANG / TZ 是每个环境可以各自配的。
+   * 几个环境配成一模一样，等于这一层白做 —— 上报里还是同一个终端。
+   */
+  const profileOf = (a) => {
+    const t = a.terminal || {};
+    return [t.term || "xterm-256color", t.termProgram || "Apple_Terminal", t.lang || "en_US.UTF-8", t.tz || "system"].join(" · ");
+  };
+  const byProfile = new Map();
+  for (const a of accounts) {
+    const k = profileOf(a);
+    if (!byProfile.has(k)) byProfile.set(k, []);
+    byProfile.get(k).push(a);
+  }
+  for (const [profile, group] of byProfile) {
+    if (group.length < 2) continue;
+    items.push(
+      item({
+        key: `terminal-shared-${group[0].id}`,
+        group: "终端画像",
+        level: "warn",
+        status: "risk",
+        title: L(`${group.length} 个环境的终端画像相同`, `${group.length} environments share one terminal profile`),
+        why: L(
+          `这几个环境的 TERM / TERM_PROGRAM / LANG / TZ 完全一样（${profile}）。内核和架构换不掉，但终端类型、语言、时区是能拉开差距的一层；撞在一起，上报里就还是同一个终端。`,
+          `These environments have identical TERM / TERM_PROGRAM / LANG / TZ (${profile}). Kernel and architecture cannot be changed, but terminal type, language and timezone can; when they match, telemetry still shows one terminal.`,
+        ),
+        detail: group.map(label).join("、"),
+        fix: { kind: "open-fingerprint", accountId: group[1].id },
+      }),
+    );
+  }
+
+  /**
+   * 环境自己的 settings.json。
+   *
+   * Claude Code 会把 settings.env 合进进程环境，优先级高于继承来的值：
+   * 我们清掉的 ANTHROPIC_BASE_URL / 代理 / CLAUDE_CODE_*，写在环境自己的
+   * settings.json 里就会被重新设上。apiKeyHelper 与 hooks 还会执行命令。
+   * 软件不替用户改设置 —— 这里只把「哪个环境、哪几个键」摆出来。
+   */
+  const settingsRisky = accounts.filter(
+    (a) => a.settings && (a.settings.envKeys.length > 0 || a.settings.apiKeyHelper || a.settings.hooks),
+  );
+  if (settingsRisky.length > 0) {
+    const endpointish = /^(ANTHROPIC_(BASE_URL|AUTH_TOKEN|API_KEY)|HTTPS?_PROXY$|ALL_PROXY$|OTEL_)/i;
+    const dangerous = settingsRisky.some(
+      (a) => a.settings.apiKeyHelper || a.settings.envKeys.some((k) => endpointish.test(k)),
+    );
+    items.push(
+      item({
+        key: "settings-env",
+        group: "只能看",
+        level: dangerous ? "danger" : "warn",
+        status: "unfixable",
+        title: L(
+          `${settingsRisky.length} 个环境的 settings.json 会覆盖被清掉的变量`,
+          `${settingsRisky.length} environments set variables back from settings.json`,
+        ),
+        why: L(
+          "Claude Code 会把 settings.env 合进进程环境，优先级高于我们注入的那一份 —— 环境里写着 ANTHROPIC_BASE_URL、代理或 CLAUDE_CODE_*，清掉也会被设回来；apiKeyHelper 和 hooks 还会执行命令。这一层软件不替你改，先看清是哪个环境、哪几个键。",
+          "Claude Code merges settings.env into the process environment and it outranks what we inject: ANTHROPIC_BASE_URL, proxies or CLAUDE_CODE_* written there come back after we clear them, and apiKeyHelper / hooks run commands. We do not edit your settings; check which environment and which keys.",
+        ),
+        detail: settingsRisky
+          .map((a) => {
+            const bits = [];
+            if (a.settings.envKeys.length) bits.push(`env: ${a.settings.envKeys.join(", ")}`);
+            if (a.settings.apiKeyHelper) bits.push("apiKeyHelper");
+            if (a.settings.hooks) bits.push("hooks");
+            return `${label(a)} · ${a.settings.file}（${bits.join(" · ")}）`;
+          })
+          .join("；"),
+      }),
+    );
+  }
+
+  /**
+   * 接管来的默认环境（~/.claude）。
+   *
+   * 它不是隔离环境：和你手敲的 claude 共用同一份凭据、设备码和对话历史。
+   * 这不是「能修」的问题 —— 默认环境的意义就是接管，说清楚边界即可。
+   */
+  const takenOver = accounts.filter((a) => a.configDir === ".claude");
+  if (takenOver.length > 0) {
+    items.push(
+      item({
+        key: "default-env",
+        group: "只能看",
+        level: "info",
+        status: "unfixable",
+        title: L("默认环境就是你原本的 ~/.claude", "The default environment is your own ~/.claude"),
+        why: L(
+          "它和你在终端里手敲的 claude 共用同一份配置、设备码和对话历史 —— 不是隔离环境。需要隔离的号请另建环境，别在这里跑；这里的身份换掉，等于把你真实的那份也换掉。",
+          "It shares config, device ID and transcripts with the claude you run in a terminal — it is not isolated. Create a separate environment for accounts that need isolation; rotating identity here would also rotate your real one.",
+        ),
+        detail: takenOver.map(label).join("、"),
+      }),
+    );
+  }
+
+  /**
+   * 受管设置（MDM / 组织策略）。
+   *
+   * 这一层在应用外面：优先级高于普通设置和进程环境，`env` 能改端点/代理，
+   * `apiKeyHelper` / `hooks` 会执行命令，`attributionProject` 更是只有它能设。
+   * 我们清环境变量、关归属行，都盖不住 MDM 下发的东西 —— 只能如实说出来。
+   */
+  if (managed.length > 0) {
+    const parts = [];
+    let risky = false;
+    for (const m of managed) {
+      if (m.error) {
+        parts.push(`${m.path}（读取失败）`);
+        continue;
+      }
+      const bits = [];
+      if (m.envKeys && m.envKeys.length) {
+        bits.push(`env: ${m.envKeys.join(", ")}`);
+        risky = true;
+      }
+      if (m.apiKeyHelper) {
+        bits.push("apiKeyHelper");
+        risky = true;
+      }
+      if (m.hooks) {
+        bits.push("hooks");
+        risky = true;
+      }
+      if (m.attributionProject) {
+        bits.push("attributionProject");
+        risky = true;
+      }
+      if (m.forceLoginMethod) {
+        bits.push(`forceLoginMethod: ${m.forceLoginMethod}`);
+        risky = true;
+      }
+      if (m.forceLoginOrgUUID) {
+        bits.push("forceLoginOrgUUID");
+        risky = true;
+      }
+      parts.push(`${m.path}${bits.length ? `（${bits.join(" · ")}）` : ""}`);
+    }
+    items.push(
+      item({
+        key: "managed-settings",
+        group: "只能看",
+        level: risky ? "danger" : "info",
+        status: "unfixable",
+        title: L("这台机器有受管设置", "This machine has managed settings"),
+        why: L(
+          "受管设置由 MDM / 组织策略下发，优先级高于普通设置和进程环境。它能改端点与代理、执行 apiKeyHelper 和 hooks；attributionProject 也只有它能设。我们在环境变量层做的一切，都盖不住这一层 —— 只能在机器策略层面移除，或者换一台机器。",
+          "Managed settings come from MDM / organization policy and outrank ordinary settings and the process environment. They can change endpoints and proxies, run apiKeyHelper and hooks, and are the only source that can set attributionProject. Nothing we do at the environment-variable layer overrides them — remove the policy or use another machine.",
+        ),
+        detail: parts.join("；"),
+      }),
+    );
+  }
+
+  /**
+   * 运行期直连。
+   *
+   * 环境隔离的前提是「进程愿意遵守代理变量」，不是系统级强制。任何一条不走
+   * 回环代理、直接连出去的 TCP，都带着外层 IP。风控上只要一次就够，
+   * 所以这里按 danger 处理，不做「偶尔一次没关系」的假设。
+   */
+  if (leaks.length > 0) {
+    const recent = leaks.slice(-5).reverse();
+    items.push(
+      item({
+        key: "session-leak",
+        group: "网络出口",
+        level: "danger",
+        status: "risk",
+        title: L(`抓到 ${leaks.length} 次直连（没走环境出口）`, `${leaks.length} direct connections bypassed the exit`),
+        why: L(
+          "这些连接的目标不是本机代理端口，说明请求带着外层 IP 直接出去了。风控上只要一次就足够，别当成统计数字 —— 看到就停掉对应会话，检查是哪个工具绕过了代理（Node 脚本、MCP server、或者新版本换了传输方式）。",
+          "These connections did not target the local proxy port, so requests left with the outer IP. One is enough for risk control — stop that session and find which tool bypassed the proxy (Node scripts, MCP servers, or a new transport in a newer build).",
+        ),
+        detail: recent
+          .map((l) => `${new Date(l.at).toLocaleTimeString()} ${l.label || l.accountId} → ${l.remote}（${l.state}）`)
+          .join("；"),
+        fix: { kind: "open-network", accountId: leaks[leaks.length - 1].accountId },
       }),
     );
   }
@@ -258,14 +516,25 @@ function build({ accounts = [], desktop = null, leak = null } = {}) {
       ),
     }),
     item({
+      key: "env-attribution",
+      group: "已加固",
+      level: "ok",
+      status: "ok",
+      title: L("每次请求的归属行已关掉", "The per-request attribution line is off"),
+      why: L(
+        "CLAUDE_CODE_ATTRIBUTION_HEADER=0。不关的话，每个请求的 system prompt 头上都会带一行 x-anthropic-billing-header：版本、入口、cc_prompt_id、cc_prev_req、轮次序号，以及 claude.ai 的 cc_project —— 把同一账号的请求按顺序串成一条链。代价是 Message Threads 不可用；确实要用就在那个环境上打开「保留归属行」。",
+        "CLAUDE_CODE_ATTRIBUTION_HEADER=0. Otherwise every request carries an x-anthropic-billing-header line in its system prompt: version, entrypoint, cc_prompt_id, cc_prev_req, turn indexes and the claude.ai cc_project — chaining one account's requests in order. The cost is Message Threads; turn on “keep the attribution line” per environment if you need it.",
+      ),
+    }),
+    item({
       key: "env-clean-creds",
       group: "已加固",
       level: "ok",
       status: "ok",
       title: L("云凭据和自定义 header 不会跟着继承", "Cloud credentials and custom headers are not inherited"),
       why: L(
-        "AWS_* / GOOGLE_APPLICATION_CREDENTIALS / ANTHROPIC_CUSTOM_HEADERS / OTEL_* / git 配置注入都清掉了 —— 不清的话，子进程可能拿着上一个环境的身份发请求。",
-        "AWS_*, GOOGLE_APPLICATION_CREDENTIALS, ANTHROPIC_CUSTOM_HEADERS, OTEL_* and injected git config are all cleared.",
+        "AWS_* / GOOGLE_APPLICATION_CREDENTIALS / OTEL_* / git 配置注入都清掉了，CLAUDE_* 和 ANTHROPIC_* 也按前缀整族清 —— 包括 CLAUDE_TRUSTED_DEVICE_TOKEN：它一旦从父进程继承进来，客户端会跳过设备注册、直接拿别的账号的设备令牌当自己的。",
+        "AWS_*, GOOGLE_APPLICATION_CREDENTIALS, OTEL_* and injected git config are cleared, and CLAUDE_* / ANTHROPIC_* are purged by prefix — including CLAUDE_TRUSTED_DEVICE_TOKEN, which would otherwise let the client skip enrollment and adopt another account's device token.",
       ),
     }),
     item({

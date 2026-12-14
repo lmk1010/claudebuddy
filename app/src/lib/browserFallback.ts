@@ -317,7 +317,9 @@ export function installBrowserFallback(): void {
     accountLogout: async () => ({ ok: false, output: unsupported }),
     accountCheckExit: async () => ({ ok: false, ip: null, reason: unsupported }),
     accountRotateIdentity: async () => ({ ok: false, reason: unsupported }),
-    accountTraces: async () => [],
+        accountDeviceKey: async () => ({ ok: false, uuid: null, file: false, keychain: false }),
+        accountForgetDeviceKey: async () => ({ ok: false, reason: unsupported }),
+        accountTraces: async () => [],
     accountRepos: async () => [],
     desktopProbe: async () => ({ installed: false, running: false, hasSafeStorage: false, exists: false, signedIn: "none" as const }),
     leakProbe: async () => ({ targets: [], stunDetected: false, udpDetected: false }),
@@ -334,6 +336,7 @@ export function installBrowserFallback(): void {
     accountRemove: async () => ({ ok: false, reason: unsupported }),
     onLoginExit: () => () => {},
     onAccountFlag: () => () => {},
+    onSessionLeak: () => () => {},
 
     pickFolder: async () => "/Users/you/projects/demo",
     openExternal: async (url) => {

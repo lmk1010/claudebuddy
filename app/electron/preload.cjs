@@ -118,7 +118,9 @@ contextBridge.exposeInMainWorld("claudeBuddy", {
   accountLogout: (id) => ipcRenderer.invoke("account:logout", { id }),
   accountCheckExit: (id) => ipcRenderer.invoke("account:checkExit", { id }),
   accountRotateIdentity: (id) => ipcRenderer.invoke("account:rotateIdentity", { id }),
-  accountTraces: (id) => ipcRenderer.invoke("account:traces", { id }),
+    accountDeviceKey: (id) => ipcRenderer.invoke("account:deviceKey", { id }),
+    accountForgetDeviceKey: (id) => ipcRenderer.invoke("account:forgetDeviceKey", { id }),
+    accountTraces: (id) => ipcRenderer.invoke("account:traces", { id }),
   accountRepos: (id) => ipcRenderer.invoke("account:repos", { id }),
   desktopProbe: (force) => ipcRenderer.invoke("desktop:probe", { force }),
   leakProbe: (force) => ipcRenderer.invoke("leak:udp", { force }),
@@ -138,6 +140,17 @@ contextBridge.exposeInMainWorld("claudeBuddy", {
     const h = (_e, p) => cb(p);
     ipcRenderer.on("account:flag", h);
     return () => ipcRenderer.off("account:flag", h);
+  },
+
+  /**
+   * 会话里抓到没走环境出口的直连。
+   *
+   * 这是一次性的「已经出去了」告警，不是预测 —— 弹出来就说明外层 IP 暴露过了。
+   */
+  onSessionLeak: (cb) => {
+    const h = (_e, p) => cb(p);
+    ipcRenderer.on("session:leak", h);
+    return () => ipcRenderer.off("session:leak", h);
   },
 
   /* ── 系统 ── */

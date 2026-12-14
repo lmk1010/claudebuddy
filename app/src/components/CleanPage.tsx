@@ -87,7 +87,7 @@ export default function CleanPage({
   /** 本应用里还有会话开着的配置目录名（如 .claude-work）—— 清它等于把正在跑的会话的登录拔掉 */
   inUse: string[];
   /** 漏斗清单里的“去处理”：交给上层跳转（配出口 / 轮换设备码 / 清痕迹） */
-  onFix?: (fix: { kind: "open-network" | "open-clean" | "rotate-identity"; accountId?: string }) => void;
+  onFix?: (fix: { kind: "open-network" | "open-clean" | "open-fingerprint" | "open-general" | "rotate-identity"; accountId?: string }) => void;
 }) {
   const busyDir = (p: string) => inUse.includes(p.replace(/^.*\//, ""));
   const [survey, setSurvey] = useState<CleanupSurvey | null>(null);

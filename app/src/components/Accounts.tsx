@@ -817,6 +817,39 @@ export function EnvModal({
                         {busy ? tr("处理中…", "Working…") : tr("轮换", "Rotate")}
                       </button>
                     </Row>
+                    <DeviceKeyRow accountId={account.id} disabled={busy} />
+                  </div>
+                  <div className="em-sub">
+                    <span>{tr("请求画像", "Request profile")}</span>
+                  </div>
+                  <div className="em-card">
+                    <Row
+                      title={tr("保留归属行", "Keep the attribution line")}
+                      desc={tr("默认关掉。只有 Message Threads 需要它", "Off by default. Only Message Threads needs it")}
+                      tip={
+                        <Help title={tr("这行是什么？", "What is this line?")}>
+                          <p>
+                            {tr(
+                              "每个请求的 system prompt 头上会带一行 x-anthropic-billing-header：版本、入口、cc_prompt_id、cc_prev_req、轮次序号，以及 claude.ai 的 Project ID。它不含硬件号，但会把同一账号的请求按顺序串成一条链。",
+                              "Every request carries an x-anthropic-billing-header line in its system prompt: version, entrypoint, cc_prompt_id, cc_prev_req, turn indexes and the claude.ai Project ID. It holds no hardware ID, but it chains one account's requests in order.",
+                            )}
+                          </p>
+                          <p>
+                            {tr(
+                              "官方开关 CLAUDE_CODE_ATTRIBUTION_HEADER=0 关掉整行；这个环境默认就是关的。",
+                              "The official switch CLAUDE_CODE_ATTRIBUTION_HEADER=0 removes the line; it is off by default for every environment.",
+                            )}
+                          </p>
+                        </Help>
+                      }
+                    >
+                      <input
+                        type="checkbox"
+                        aria-label={tr("保留归属行", "Keep the attribution line")}
+                        checked={account.showAttribution === true}
+                        onChange={(e) => onPatch({ showAttribution: e.target.checked })}
+                      />
+                    </Row>
                   </div>
                   <div className="em-sub">
                     <span>{tr("终端画像", "Terminal profile")}</span>
@@ -1055,6 +1088,92 @@ export function EnvModal({
         </>
       )}
     </Modal>
+  );
+}
+
+/**
+ * 受信设备密钥。
+ *
+ * 从 claude.exe 里读出来的事实：钥匙串服务是 `Claude Code-device-keys`，
+ * -a 是 claude.ai 账号 UUID；文件兜底是 ~/.claude/.device-keys.json。
+ * 两处都不随 CLAUDE_CONFIG_DIR 走 —— 所以轮换 userID / machineID 换不掉它。
+ * 这里只展示状态，删除必须由用户自己点。
+ */
+function DeviceKeyRow({ accountId, disabled }: { accountId: string; disabled: boolean }) {
+  const [st, setSt] = useState<{ uuid: string | null; file: boolean; keychain: boolean } | null>(null);
+  const [working, setWorking] = useState(false);
+  const [note, setNote] = useState<string | null>(null);
+
+  useEffect(() => {
+    let alive = true;
+    setSt(null);
+    setNote(null);
+    void window.claudeBuddy
+      .accountDeviceKey(accountId)
+      .then((r) => alive && setSt({ uuid: r.uuid, file: r.file, keychain: r.keychain }))
+      .catch(() => alive && setSt({ uuid: null, file: false, keychain: false }));
+    return () => {
+      alive = false;
+    };
+  }, [accountId]);
+
+  const has = Boolean(st && (st.file || st.keychain));
+  const where = [
+    st?.file ? "~/.claude/.device-keys.json" : null,
+    st?.keychain ? tr("登录钥匙串（本机记录）", "login keychain (this machine)") : null,
+  ]
+    .filter(Boolean)
+    .join(" + ");
+
+  const clear = async () => {
+    setWorking(true);
+    setNote(null);
+    const r = await window.claudeBuddy
+      .accountForgetDeviceKey(accountId)
+      .catch((error) => ({ ok: false, reason: String(error) }));
+    setWorking(false);
+    if (!r.ok) {
+      setNote(r.reason ?? tr("清除失败", "Failed"));
+      return;
+    }
+    // 重新读一次状态：钥匙串里是整机一份文档，可能还留着别的账号
+    const next = await window.claudeBuddy.accountDeviceKey(accountId).catch(() => null);
+    if (next) setSt({ uuid: next.uuid, file: next.file, keychain: next.keychain });
+    setNote(tr("已清除，下次要求设备证明时会重新登记", "Cleared; it re-enrolls the next time attestation is required"));
+  };
+
+  return (
+    <Row
+      title={tr("受信设备密钥", "Trusted-device key")}
+      desc={
+        has
+          ? where
+          : st?.uuid
+            ? tr("这个账号还没登记", "Not enrolled for this account")
+            : tr("登录后才有", "Available after sign-in")
+      }
+      tip={
+        <Help title={tr("为什么轮换换不掉它？", "Why doesn't rotation replace it?")}>
+          <p>
+            {tr(
+              "密钥按 claude.ai 账号签发，存在登录钥匙串（整机一份文档，按账号存放）和 ~/.claude/.device-keys.json，都不在配置目录。轮换 userID / machineID 只改了配置目录里那两串，设备密钥不动。",
+              "The key is issued per claude.ai account and kept in the login keychain (one machine-wide document, stored per account) and ~/.claude/.device-keys.json — both outside the config folder. Rotating userID / machineID only rewrites those two strings.",
+            )}
+          </p>
+          <p>
+            {tr(
+              "它不含硬件信息，但能证明「这台机器登记过」。要彻底重置就清掉它；下次登录时客户端会重新登记。",
+              "It holds no hardware data but proves this machine was enrolled. Clear it for a full reset; the client enrolls again on the next sign-in.",
+            )}
+          </p>
+        </Help>
+      }
+    >
+      <button className="btn" onClick={() => void clear()} disabled={!has || working || disabled}>
+        {working ? tr("处理中…", "Working…") : tr("清除", "Clear")}
+      </button>
+      {note && <small style={{ marginLeft: 8 }}>{note}</small>}
+    </Row>
   );
 }
 

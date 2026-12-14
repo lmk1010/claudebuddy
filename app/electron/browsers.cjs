@@ -104,8 +104,36 @@ function list() {
   return out;
 }
 
-/** 把选项 id 翻成 `open` 的参数。认不出的 id 一律当系统默认，绝不拼外来字符串 */
-function openArgs(id, url) {
+/**
+ * 浏览器允许接收的代理地址。
+ *
+ * Chromium 的 --proxy-server **不支持** URL 里的用户名密码：带 @ 的地址会被
+ * 当成畸形参数。所以有认证的代理直接不传，宁可不改，也不要传一个必然失败的参数。
+ * 同时把字符集卡死，避免把外来字符串拼进命令行参数。
+ */
+function safeProxy(proxy) {
+  const s = String(proxy || "").trim();
+  if (!/^(https?|socks5):\/\/[a-z0-9._:[\]-]+$/i.test(s)) return null;
+  return s;
+}
+
+/** 传进来的资料目录只允许它是个绝对路径，别无脑信任 */
+function safeDir(dir) {
+  const s = String(dir || "");
+  return path.isAbsolute(s) && !s.includes("\n") && !s.includes("\0") ? s : null;
+}
+
+/**
+ * 把选项 id 翻成 `open` 的参数。认不出的 id 一律当系统默认，绝不拼外来字符串。
+ *
+ * opts.proxy / opts.profileDir 是给登录用的：
+ *   · proxy —— 让授权页也从**这个环境的出口**出去。不然登录那一下用的是本机
+ *     IP，API 请求却从住宅出口走，服务端看到的是两条线在同一时刻拼起来。
+ *   · profileDir —— 隐私窗口再套一个一次性资料目录，保证这次登录真的从零开始
+ *     （同一个 Chrome 实例里点 --incognito 也可能带上已有会话的痕迹）。
+ * 两者都只有 Chromium 系支持；Firefox / Safari 没有等价的命令行开关，保持原样。
+ */
+function openArgs(id, url, opts = {}) {
   if (id === "safari") return ["-a", "Safari", url];
   if (id === "arc") return ["-a", "Arc", url];
   if (id === "firefox") return ["-a", "Firefox", url];
@@ -113,16 +141,21 @@ function openArgs(id, url) {
   const [key, rest] = String(id).split(":");
   const b = CHROMIUM.find((x) => x.key === key);
   if (b && rest) {
-    if (rest === "private") return ["-na", b.app, "--args", b.privFlag, url];
+    const proxy = safeProxy(opts.proxy);
+    const flags = proxy ? [`--proxy-server=${proxy}`] : [];
+    if (rest === "private") {
+      const dir = safeDir(opts.profileDir);
+      return ["-na", b.app, "--args", b.privFlag, ...(dir ? [`--user-data-dir=${dir}`] : []), ...flags, url];
+    }
     // 资料目录名只认 Local State 里真实存在的，防止被塞进奇怪的参数
-    if (chromiumProfiles(b).some((p) => p.dir === rest)) return ["-na", b.app, "--args", `--profile-directory=${rest}`, url];
+    if (chromiumProfiles(b).some((p) => p.dir === rest)) return ["-na", b.app, "--args", `--profile-directory=${rest}`, ...flags, url];
   }
   return [url];
 }
 
-function open(id, url) {
+function open(id, url, opts = {}) {
   return new Promise((resolve) => {
-    execFile("open", openArgs(id, url), { timeout: 8000 }, (err) => resolve(!err));
+    execFile("open", openArgs(id, url, opts), { timeout: 8000 }, (err) => resolve(!err));
   });
 }
 
@@ -142,4 +175,4 @@ function ensureHook(userData) {
   return p;
 }
 
-module.exports = { list, open, ensureHook, defaultLoginBrowser };
+module.exports = { list, open, openArgs, ensureHook, defaultLoginBrowser };

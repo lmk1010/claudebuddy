@@ -94,6 +94,23 @@ export interface RotateResult {
 }
 
 /**
+ * 受信设备密钥的状态。
+ *
+ * 密钥按 claude.ai 账号签发，存在登录钥匙串（服务名 `Claude Code-device-keys`，
+ * 整机一份 JSON 文档、按账号存放），文件兜底是 ~/.claude/.device-keys.json ——
+ * 都不随 CLAUDE_CONFIG_DIR 走。
+ */
+export interface DeviceKeyState {
+  ok?: boolean;
+  /** 登录账号的 UUID；没登录就是 null */
+  uuid: string | null;
+  /** ~/.claude/.device-keys.json 里有这个账号的键 */
+  file: boolean;
+  /** 登录钥匙串里有设备密钥记录（体检传入账号列表时才是本账号；面板单独查询时是「本机有」） */
+  keychain: boolean;
+}
+
+/**
  * Claude Desktop 的本地体检结果。
  *
  * 桌面端不归任何环境管：Cookies、IndexedDB、Safe Storage 都是整机一份，
@@ -184,7 +201,7 @@ export interface RiskItem {
   why: string;
   detail?: string | null;
   /** 能点的动作；null = 只能看 */
-  fix?: { kind: "open-network" | "open-clean" | "rotate-identity"; accountId?: string } | null;
+  fix?: { kind: "open-network" | "open-clean" | "open-fingerprint" | "open-general" | "rotate-identity"; accountId?: string } | null;
 }
 
 export interface RiskReport {
@@ -830,7 +847,11 @@ export interface ClaudeBuddyBridge {
   accountLogout(id: string): Promise<{ ok: boolean; output: string }>;
   accountCheckExit(id: string): Promise<ExitCheck>;
   accountRotateIdentity(id: string): Promise<RotateResult>;
-  accountTraces(id: string): Promise<TraceItem[]>;
+    /** 本环境登录账号的受信设备密钥（钥匙串 / 文件兜底）在不在。只读，不弹授权框 */
+    accountDeviceKey(id: string): Promise<DeviceKeyState>;
+    /** 清掉这个账号的设备密钥（文件 + 钥匙串）。登录态不动 */
+    accountForgetDeviceKey(id: string): Promise<{ ok: boolean; reason?: string; file?: boolean; keychain?: boolean }>;
+    accountTraces(id: string): Promise<TraceItem[]>;
   /** 这个环境碰过的仓库指纹（git remote 的 sha256 前 16 位） */
   accountRepos(id: string): Promise<string[]>;
   /** Claude Desktop 的本地体检：不联网、不解密，只读文件与进程 */
@@ -855,6 +876,11 @@ export interface ClaudeBuddyBridge {
   onLoginExit(cb: (p: { id: string; termId: string; exitCode: number | null }) => void): () => void;
   /** 会话里看到 Claude 说「账号在暂时风控」时，主进程把这个环境标出来 */
   onAccountFlag(cb: (p: { accountId: string }) => void): () => void;
+
+  /** 抓到一次没走环境出口的直连（已经发生，不是预测） */
+  onSessionLeak(
+    cb: (p: { at: number; accountId: string; label?: string; sessionId: string; remote: string; state: string; pid: number }) => void,
+  ): () => void;
 
   pickFolder(): Promise<string | null>;
   /** 在系统浏览器里打开链接（登录授权用） */

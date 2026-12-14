@@ -13,7 +13,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="License"></a>
   <img src="https://img.shields.io/badge/Electron-44-47848F?logo=electron&logoColor=white" alt="Electron">
   <img src="https://img.shields.io/badge/React-19-61DAFB?logo=react&logoColor=white" alt="React">
-  <a href="https://github.com/lmk1010/claudebuddy/releases"><img src="https://img.shields.io/badge/version-0.2.5-cc785c" alt="Version"></a>
+  <a href="https://github.com/lmk1010/claudebuddy/releases"><img src="https://img.shields.io/badge/version-0.2.11-cc785c" alt="Version"></a>
 </p>
 
 <p align="center">

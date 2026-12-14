@@ -34,7 +34,7 @@ const { L } = require("./i18n.cjs");
 const os = require("node:os");
 const { randomUUID } = require("node:crypto");
 const { execFile } = require("node:child_process");
-const { connectionArgs, proxyHost } = require("./network.cjs");
+const { connectionArgs, proxyHost, proxyUrl } = require("./network.cjs");
 const { isIP } = require("node:net");
 const browsersModule = require("./browsers.cjs");
 
@@ -77,6 +77,15 @@ const startingTerms = new Map();
 const completedClones = new Map();
 /** 每个终端的活动记录，用于节奏看护 */
 const activity = new Map();
+
+/**
+ * 运行期抓到的直连记录。
+ *
+ * 只存在内存里：重启即清。风控上「只要一次就够」，所以一条都不能悄悄丢掉 ——
+ * 体检页会把最近这些摆出来，告警条也同时弹。
+ */
+const sessionLeaks = [];
+const MAX_SESSION_LEAKS = 50;
 /** 正在跑登录流程的终端，按 termId 索引。 */
 const loginTerms = new Map();
 
@@ -168,6 +177,7 @@ const acct = require("./account.cjs");
 const usage = require("./usage.cjs");
 const desktopModule = require("./desktop.cjs");
 const leakModule = require("./leak.cjs");
+const leakWatch = require("./leakwatch.cjs");
 const riskModule = require("./risk.cjs");
 const updater = require("./updater.cjs");
 
@@ -317,6 +327,36 @@ function spawnTerm(opts) {
   });
 
   terms.set(id, p);
+
+  /**
+   * 这个会话的直连告警。
+   *
+   * 只在「配了代理的 claude 会话」上开：直连环境本来就是直连，盯了只会刷屏。
+   * 放行列表里带上配置的代理地址（回环本来就被放行），这样局域网代理不会被误报。
+   */
+  let stopLeakWatch = null;
+  if (command === "claude" && proxy) {
+    stopLeakWatch = leakWatch.watch(p.pid, {
+      allow: [{ host: proxyHost(resolved.proxy.host), port: Number(resolved.proxy.port) }],
+      onLeak: (leak) => {
+        const record = {
+          at: Date.now(),
+          accountId: resolved.id,
+          label: resolved.label,
+          sessionId: id,
+          remote: leak.remote,
+          state: leak.state,
+          pid: leak.pid,
+        };
+        sessionLeaks.push(record);
+        if (sessionLeaks.length > MAX_SESSION_LEAKS) sessionLeaks.shift();
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send("session:leak", record);
+        }
+      },
+    });
+  }
+
   activity.set(id, {
     accountId: resolved.id,
     launchRouteKey: routeKey(resolved),
@@ -376,6 +416,10 @@ function spawnTerm(opts) {
 
   p.onExit(({ exitCode }) => {
     if (terms.get(id) !== p) return;
+    if (stopLeakWatch) {
+      stopLeakWatch();
+      stopLeakWatch = null;
+    }
     terms.delete(id);
     activity.delete(id);
     /**
@@ -1930,6 +1974,26 @@ ipcMain.handle("app:setLang", (_e, l) => {
   return true;
 });
 
+/**
+ * 登录浏览器的两个参数：代理与一次性资料目录。
+ *
+ * proxy —— 授权页也必须从**这个环境的出口**出去。否则登录那一下用的是本机 IP，
+ *          随后所有 API 请求却从住宅出口走，两条线在同一时刻拼在一起，
+ *          前面所有出口配置在点「登录」这一下就白做了。
+ * profileDir —— 隐私窗口再套一个一次性资料目录，保证这次登录真的从零开始。
+ *
+ * 代理地址里带用户名密码时不传：Chromium 的 --proxy-server 不支持认证信息，
+ * 传了只会让浏览器起不来。宁可回退到原来的行为，也不发一个必然失败的参数。
+ */
+function loginBrowserOpts(account) {
+  const p = proxyUrl(account.proxy);
+  const hasAuth = Boolean(account.proxy && (account.proxy.username || account.proxy.password));
+  return {
+    proxy: p && !hasAuth ? p : null,
+    profileDir: path.join(os.tmpdir(), `claudebuddy-login-${randomUUID()}`),
+  };
+}
+
 ipcMain.handle("account:login", async (_e, { id, browser }) => {
   const a = resolveAccount(id);
   const bin = acct.claudeBin();
@@ -1971,7 +2035,7 @@ ipcMain.handle("account:login", async (_e, { id, browser }) => {
       /* 已删 */
     }
     const authorizationUrl = url.trim();
-    const opened = choice !== "copy" && await browsersModule.open(choice, authorizationUrl);
+    const opened = choice !== "copy" && await browsersModule.open(choice, authorizationUrl, loginBrowserOpts(a));
     if (!opened) clipboard.writeText(authorizationUrl);
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.webContents.send("login:url", { id, url: authorizationUrl, browser: opened ? choice : "copy" });
@@ -2192,6 +2256,19 @@ ipcMain.handle("account:remove", async (_e, { id, purge }) => {
     }
   }
 
+  /**
+   * 设备密钥按 claude.ai 账号签发，存在配置目录**之外**（钥匙串 +
+   * ~/.claude/.device-keys.json）。删目录之前先记下这个环境登录的是哪个号 ——
+   * 目录一删，oauthAccount 就读不到了。
+   *
+   * 同时看有没有别的环境还在用同一个号：同一个号的两个环境共用一把设备密钥，
+   * 删掉其中一个不该把另一个的设备信任一起清掉。
+   */
+  const accountUuid = acct.accountUuidOf(a);
+  const uuidShared = accountUuid
+    ? acct.getAccounts().some((other) => other.id !== a.id && acct.accountUuidOf(other) === accountUuid)
+    : false;
+
   // 接管来的默认环境（~/.claude）不允许连目录删 —— 那是用户原本的 Claude Code
   if (purge) {
     if (a.configDir === ".claude") {
@@ -2213,7 +2290,20 @@ ipcMain.handle("account:remove", async (_e, { id, purge }) => {
   // 代理密码跟着这个环境一起走，不能留在本机
   acct.deleteProxySecret(a.id);
 
-  return { ok: true, purged: Boolean(purge), configDir: a.configDir };
+  /**
+   * 彻底删环境时，把属于这个号、又没有被其他环境共用的设备密钥一起清掉。
+   * 只从列表里移除、目录还在的话不清 —— 环境还在磁盘上，密钥仍对应它。
+   */
+  let deviceKey = null;
+  if (purge && accountUuid && !uuidShared) {
+    try {
+      deviceKey = acct.forgetDeviceKeyByUuid(accountUuid);
+    } catch {
+      deviceKey = null;
+    }
+  }
+
+  return { ok: true, purged: Boolean(purge), configDir: a.configDir, deviceKey };
 });
 
 /** 检测出口 IP —— 走该账号真实的代理环境变量 */
@@ -2247,6 +2337,45 @@ ipcMain.handle("account:rotateIdentity", async (_e, { id }) => {
   }
 });
 
+/**
+ * 这台机器上，这个环境登录的账号有没有受信设备密钥。
+ *
+ * 密钥存在钥匙串（~/.claude/.device-keys.json 兜底），**不随配置目录走**，
+ * 所以轮换 userID / machineID 换不掉它。这里只读，不弹授权框。
+ */
+ipcMain.handle("account:deviceKey", (_e, { id }) => {
+  const a = resolveAccount(id);
+  try {
+    return { ok: true, ...acct.deviceKeyState(a) };
+  } catch (err) {
+    return { ok: false, uuid: null, file: false, keychain: false, reason: String(err?.message || err) };
+  }
+});
+
+/**
+ * 清掉这个账号的设备密钥（文件 + 钥匙串）。
+ *
+ * 会让服务端下一次要求重新登记这台设备；账号和登录态本身不动。
+ * 有活着的终端时拒绝 —— 否则客户端会把旧密钥再写回去。
+ */
+ipcMain.handle("account:forgetDeviceKey", async (_e, { id }) => {
+  const a = resolveAccount(id);
+  for (const meta of activity.values()) {
+    if (meta.accountId === id) {
+      return { ok: false, reason: L("该账号还有运行中的终端，先关掉再清设备密钥", "This account still has a running terminal; close it before clearing the device key") };
+    }
+  }
+  try {
+    const r = acct.forgetDeviceKey(a);
+    if (!r.ok) {
+      return { ok: false, reason: r.reason === "no-account-uuid" ? L("这个环境还没登录，没有可清的设备密钥", "This environment is not signed in, so there is no device key to clear") : L("没有找到可清的设备密钥", "No device key was found") };
+    }
+    return { ok: true, ...r };
+  } catch (err) {
+    return { ok: false, reason: String(err?.message || err) };
+  }
+});
+
 /** 痕迹清单 —— 清理前先让人看清有什么 */
 ipcMain.handle("account:traces", (_e, { id }) => {
   const a = resolveAccount(id);
@@ -2258,8 +2387,64 @@ ipcMain.handle("account:traces", (_e, { id }) => {
  * 一次把所有环境量一遍（设备码、痕迹）+ 整机两项探测，交给 risk.cjs 排版。
  * 只在打开体检页时跑，不进状态刷新 —— 里面要读目录大小，不该拖慢界面。
  */
+/**
+ * 受管设置（MDM / 组织策略）。
+ *
+ * 优先级高于普通设置和进程环境：里面的 `env` 可以改端点/代理，`apiKeyHelper`
+ * 和 `hooks` 会执行命令，`attributionProject` 更是**只有**从受管设置里才生效。
+ * 这一层在应用外面，我们改不了，只能如实告诉用户「这台机器被下发了什么」。
+ *
+ * 路径取自二进制字符串表：
+ *   macOS  /Library/Application Support/ClaudeCode/managed-settings.json
+ *   Linux  /etc/claude-code/managed-settings.json
+ *   Windows C:\Program Files\ClaudeCode\managed-settings.json
+ */
+const MANAGED_SETTINGS_PATHS =
+  process.platform === "darwin"
+    ? ["/Library/Application Support/ClaudeCode/managed-settings.json"]
+    : process.platform === "win32"
+      ? ["C:\\Program Files\\ClaudeCode\\managed-settings.json"]
+      : ["/etc/claude-code/managed-settings.json"];
+
+function inspectManagedSettings() {
+  const found = [];
+  for (const p of MANAGED_SETTINGS_PATHS) {
+    let raw;
+    try {
+      if (!fs.existsSync(p)) continue;
+      raw = fs.readFileSync(p, "utf8");
+    } catch (err) {
+      found.push({ path: p, error: String(err?.message || err) });
+      continue;
+    }
+    try {
+      const j = JSON.parse(raw);
+      const envKeys = j && j.env && typeof j.env === "object" ? Object.keys(j.env) : [];
+      found.push({
+        path: p,
+        envKeys,
+        apiKeyHelper: Boolean(j?.apiKeyHelper),
+        attributionProject: typeof j?.attributionProject === "string" ? j.attributionProject : null,
+        hooks: Boolean(j?.hooks && Object.keys(j.hooks).length),
+        forceLoginMethod: j?.forceLoginMethod || null,
+        forceLoginOrgUUID: j?.forceLoginOrgUUID || null,
+      });
+    } catch (err) {
+      found.push({ path: p, error: String(err?.message || err) });
+    }
+  }
+  return found;
+}
+
 ipcMain.handle("risk:audit", () => {
   const st = loadState();
+  /**
+   * 钥匙串里有没有设备密钥：只查条目存在，不读内容。
+   *
+   * 读文档带 -w 会触发系统授权框，而体检页是自动打开的 —— 不能让人一进来就被
+   * 弹窗。这里只回答「本机有没有」；具体属于哪个账号，等用户点「清除」时再读。
+   */
+  const keychainPresent = acct.keychainItemExists();
   const accounts = (st?.accounts || []).map((a) => {
     const full = resolveAccount(a.id) || a;
     return {
@@ -2270,6 +2455,11 @@ ipcMain.handle("risk:audit", () => {
       enforceProxy: a.enforceProxy,
       lastExitIp: a.lastExitIp,
       identity: acct.readIdentity(full),
+      deviceKey: acct.deviceKeyState(full, []),
+      /** 同一个 claude.ai 账号开两个环境 —— 服务端一眼就能连起来 */
+      accountUuid: acct.accountUuidOf(full),
+      /** 终端画像：终端类型 / 语言 / 时区是我们唯一能拉开的一层 */
+      terminal: a.terminal || {},
       traces: acct.inspectTraces(full),
     };
   });
@@ -2277,6 +2467,9 @@ ipcMain.handle("risk:audit", () => {
     accounts,
     desktop: desktopModule.probe(),
     leak: leakModule.probe(),
+    managed: inspectManagedSettings(),
+    keychainPresent,
+    leaks: sessionLeaks.slice(-20),
   });
 });
 

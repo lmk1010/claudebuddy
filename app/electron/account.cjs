@@ -15,7 +15,7 @@ const path = require("node:path");
 const fs = require("node:fs");
 const os = require("node:os");
 const crypto = require("node:crypto");
-const { execFile, spawnSync } = require("node:child_process");
+const { execFile, execFileSync, spawnSync } = require("node:child_process");
 const { L } = require("./i18n.cjs");
 const { findClaude, claudeExecutionEnv } = require("./checkup.cjs");
 const { connectionArgs, proxyUrl } = require("./network.cjs");
@@ -62,6 +62,23 @@ function systemTz() {
     return "UTC";
   }
 }
+
+/**
+ * 终端类型 → 常见版本号。
+ *
+ * 用来把 TERM_PROGRAM 和 TERM_PROGRAM_VERSION 配成一对。数值只是「常见」，
+ * 不是从本机读的 —— 读本机就等于把宿主终端暴露出来，和这层隔离的目的相反。
+ */
+const TERM_PROGRAM_VERSIONS = {
+  Apple_Terminal: "450.1",
+  "iTerm.app": "3.5.14",
+  vscode: "1.96.2",
+  WezTerm: "20240203-110809-5046fc22",
+  Hyper: "3.4.1",
+  WarpTerminal: "0.2024.10.29.08.05.stable_03",
+  tmux: "3.4",
+  screen: "4.09.01",
+};
 
 // ─────────────────────────────────────────── 跨进程调用 claude
 
@@ -140,9 +157,33 @@ function envForAccount(account, { includeProxy = true, managed = false } = {}) {
    * Claude Code 自己的运行标记也要清：应用若是从一个 Claude Code 会话里启动的，
    * 会继承 CLAUDECODE / CLAUDE_CODE_CHILD_SESSION 等，新会话就会以为自己是子会话
    * （实测会报「Transcript saving is off — inherited CLAUDE_CODE_CHILD_SESSION marker」，不存对话记录）。
+   *
+   * 2.1.346 里还有一条更隐蔽的：CLAUDE_TRUSTED_DEVICE_TOKEN。
+   * 二进制里的原文是「CLAUDE_TRUSTED_DEVICE_TOKEN env var is set, skipping
+   * enrollment (env var takes precedence)」—— 只要这个变量在，客户端就跳过设备
+   * 注册，直接拿它当本机的受信设备令牌。令牌是**按 claude.ai 账号签发**的，
+   * 从父进程漏进来就等于把别的账号的设备身份借给了这个环境。
+   *
+   * 它的前缀既不是 CLAUDECODE 也不是 CLAUDE_CODE_，按旧的两条规则清不掉，
+   * 所以这里改成按前缀整族清：CLAUDE_* 全清（连我们自己的 CLAUDE_BUDDY_* 也清，
+   * 那是应用标记，不该出现在子进程里），ANTHROPIC_* 只保留模型偏好 ——
+   * 其余全是凭据、端点和身份开关。
    */
+  const KEEP_ANTHROPIC = new Set([
+    "ANTHROPIC_MODEL",
+    "ANTHROPIC_SMALL_FAST_MODEL",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+    "ANTHROPIC_CUSTOM_MODEL_OPTION",
+  ]);
   for (const k of Object.keys(env)) {
-    if (k === "CLAUDECODE" || k.startsWith("CLAUDE_CODE_")) delete env[k];
+    const key = k.toUpperCase();
+    if (key === "CLAUDECODE" || key.startsWith("CLAUDE_")) {
+      delete env[k];
+      continue;
+    }
+    if (key.startsWith("ANTHROPIC_") && !KEEP_ANTHROPIC.has(key)) delete env[k];
   }
   for (const key of [
     "HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy", "ALL_PROXY", "all_proxy",
@@ -153,13 +194,13 @@ function envForAccount(account, { includeProxy = true, managed = false } = {}) {
   }
 
   /**
-   * 会“把请求指到别人那儿”的变量。
+   * 会“把请求指到别人那儿”的云凭据。
    *
    * 实测从 claude.exe 里扫出来的：它真的会读这些。从父进程继承下来，
    * 轻则把这一轮的调用记到另一个账号/项目名下，重则拿着别人的云凭据发请求。
+   * ANTHROPIC_* 那一组（CUSTOM_HEADERS / UNIX_SOCKET / VERTEX_PROJECT_ID 等）
+   * 上面已经按前缀清掉了，这里只管云厂商、git 状态和启动注入。
    */
-  delete env.ANTHROPIC_CUSTOM_HEADERS; // 自定义 header，可能带着上一个环境的标识
-  delete env.ANTHROPIC_UNIX_SOCKET; // 指向别的本地 socket
   for (const k of [
     "AWS_ACCESS_KEY_ID",
     "AWS_SECRET_ACCESS_KEY",
@@ -167,19 +208,83 @@ function envForAccount(account, { includeProxy = true, managed = false } = {}) {
     "AWS_PROFILE",
     "AWS_REGION",
     "AWS_DEFAULT_REGION",
+    "AWS_ROLE_ARN",
+    "AWS_WEB_IDENTITY_TOKEN_FILE",
+    "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+    "AWS_CONTAINER_CREDENTIALS_FULL_URI",
     "GOOGLE_APPLICATION_CREDENTIALS",
-    "ANTHROPIC_VERTEX_PROJECT_ID",
-    "ANTHROPIC_BEDROCK_BASE_URL",
-    "ANTHROPIC_VERTEX_BASE_URL",
+    "GOOGLE_CLOUD_PROJECT",
+    "GCLOUD_PROJECT",
+    "AZURE_CLIENT_ID",
+    "AZURE_CLIENT_SECRET",
+    "AZURE_TENANT_ID",
+    "DOCKER_HOST",
+    /** git 的进程级状态：从父进程继承过来会让命令操作到别的仓库 */
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_NAMESPACE",
+    /** 密码助手：可能把宿主已经解锁的凭据借给这个环境 */
+    "GIT_ASKPASS",
+    "SSH_ASKPASS",
+    /** bash/sh 的启动注入 */
+    "BASH_ENV",
+    "ENV",
   ]) {
     delete env[k];
   }
-  /** git 的临时配置注入：会改掉这个会话里所有 git 命令的隉为 */
+  /** git 的临时配置注入：会改掉这个会话里所有 git 命令的行为 */
   delete env.GIT_CONFIG_COUNT;
   delete env.GIT_CONFIG_PARAMETERS;
   for (const k of Object.keys(env)) if (k.startsWith("GIT_CONFIG_KEY_")) delete env[k];
   /** OTEL 导出器：别人机器上配的收集端点，不能跟着继承 */
   for (const k of Object.keys(env)) if (k.startsWith("OTEL_")) delete env[k];
+  /**
+   * 宿主终端留下的身份标记。
+   *
+   * 这些不是 Claude Code 自己设的，而是从启动它的终端继承来的。二进制里能查到
+   * 它确实会读：TERM_PROGRAM_VERSION / TERM_SESSION_ID / ITERM_SESSION_ID /
+   * LC_TERMINAL / COLORFGBG / TMUX_PANE / SSH_CONNECTION 都出现在字符串表里。
+   *
+   * 终端画像本来就是我们唯一能拉开差距的一层（TERM / TERM_PROGRAM / LANG / TZ），
+   * 留着宿主那一份，等于几个环境又共享同一个终端指纹 —— 应用从 iTerm / VS Code /
+   * tmux 里启动时尤其明显。
+   */
+  for (const k of [
+    // 终端会话号 / 配置名
+    "TERM_SESSION_ID", "TERM_PROGRAM_VERSION", "COLORFGBG", "VTE_VERSION", "KONSOLE_VERSION",
+    "ITERM_SESSION_ID", "ITERM_PROFILE", "ITERM_PROFILE_NAME", "LC_TERMINAL", "LC_TERMINAL_VERSION",
+    // 复用器（tmux / screen）
+    "TMUX", "TMUX_PANE", "STY", "WINDOW", "WINDOWID",
+    // 远程登录：会把用户的本地网段和跳板机地址带进来
+    "SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY",
+    // 具体终端的私有标记
+    "WT_SESSION", "WT_PROFILE_ID",
+    "VSCODE_IPC_HOOK", "VSCODE_IPC_HOOK_CLI", "VSCODE_GIT_ASKPASS_NODE", "VSCODE_GIT_ASKPASS_MAIN",
+    "VSCODE_GIT_IPC_HANDLE", "VSCODE_INJECTION", "VSCODE_PID", "VSCODE_CWD",
+    "WARP_IS_LOCAL_SHELL_SESSION", "WARP_TERMINAL_SESSION_UUID",
+    "WEZTERM_EXECUTABLE", "WEZTERM_PANE", "KITTY_WINDOW_ID", "KITTY_PID",
+    "ALACRITTY_WINDOW_ID", "ALACRITTY_SOCKET",
+  ]) {
+    delete env[k];
+  }
+  /**
+   * 通用注入口。
+   *
+   * NODE_OPTIONS 可以 --require 任意脚本，NODE_EXTRA_CA_CERTS / SSL_CERT_FILE /
+   * CURL_CA_BUNDLE 能换掉整条 TLS 信任链 —— 从父进程继承下来，等于让别人给这个
+   * 环境的网络请求加一层自己的信任锚或代码。这些都不是 Claude Code 自己的配置，
+   * 一律不继承。
+   */
+  for (const k of [
+    "NODE_OPTIONS", "NODE_EXTRA_CA_CERTS", "NODE_TLS_REJECT_UNAUTHORIZED",
+    "SSL_CERT_FILE", "SSL_CERT_DIR", "CURL_CA_BUNDLE", "REQUESTS_CA_BUNDLE",
+    "GIT_SSL_CAINFO", "GIT_SSL_CAPATH", "PIP_CERT",
+  ]) {
+    delete env[k];
+  }
 
   /**
    * 默认环境（~/.claude）不能显式设 CLAUDE_CONFIG_DIR：只要设了，CLI 就去找
@@ -202,6 +307,15 @@ function envForAccount(account, { includeProxy = true, managed = false } = {}) {
    * 每个环境上报的都是宿主那个终端 —— 白白多一条相同的指纹。
    */
   env.TERM_PROGRAM = t.termProgram || "Apple_Terminal";
+  /**
+   * 版本号要跟 TERM_PROGRAM 配套。
+   *
+   * Claude Code 会读 TERM_PROGRAM_VERSION。只设终端类型、留着宿主终端的版本，
+   * 就会出现「Apple_Terminal + iTerm 的版本号」这种一眼假的组合；完全不设又
+   * 少一项，画像反而不完整。按终端类型给一个常见版本，用户改类型时跟着换。
+   */
+  env.TERM_PROGRAM_VERSION =
+    t.termProgramVersion || TERM_PROGRAM_VERSIONS[env.TERM_PROGRAM] || "450.1";
   env.LANG = t.lang || "en_US.UTF-8";
   env.LC_ALL = env.LANG;
   /**
@@ -281,6 +395,36 @@ function envForAccount(account, { includeProxy = true, managed = false } = {}) {
    * 我们不需要它们：一旦发了，服务端就能把 deviceId 和 accountUuid 放在同一条记录里。
    */
   env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = "1";
+  /**
+   * 再把两个子开关单独写一遍。
+   *
+   * NONESSENTIAL 是「总开关」，语义由上游定义；万一哪天它只关一部分，
+   * 错误上报或自动更新就会漏出来。这两个是它覆盖的明细里最值得单独钉死的：
+   *   · DISABLE_ERROR_REPORTING —— Sentry，错误里可能带 cwd、路径和会话内容；
+   *   · DISABLE_AUTOUPDATER    —— 更新检查会把版本和 IP 一起送出去，还会在
+   *                               会话中途把二进制换掉。
+   * 两者都不影响模型请求，也不改变现有功能范围。
+   */
+  env.DISABLE_ERROR_REPORTING = "1";
+  env.DISABLE_AUTOUPDATER = "1";
+  /**
+   * 归属行。
+   *
+   * 2.1.322 / 2.1.346 的请求里都带一条（拼在 system prompt 的头上，不是 HTTP 头）：
+   *   x-anthropic-billing-header: cc_version=<版本>.<首条消息哈希>;
+   *     cc_entrypoint=<入口>; cc_prompt_id=<uuid>; cc_turn_origin=…;
+   *     cc_prompt_index=…; cc_turn_index=…; cc_prev_req=…; cc_prev_msg=…;
+   *     cc_project=<claude.ai Project ID>; cc_project_src=…; cc_workload=…;
+   *     cc_is_subagent=…
+   * 里面没有硬件号，但它把同一账号的请求按 cc_prev_req / 轮次序号串成一条链，
+   * 并在 cc_project 里带出 claude.ai 的 Project ID —— 账号级身份，跨环境不共享，
+   * 但在同一环境下是一条稳定的请求画像。
+   *
+   * 官方开关 =0 关掉整行（changelog 明确写了）；代价是这次会话不能用
+   * Message Threads。默认关；确实要用就给环境配 showAttribution: true。
+   */
+  if (account.showAttribution === true) delete env.CLAUDE_CODE_ATTRIBUTION_HEADER;
+  else env.CLAUDE_CODE_ATTRIBUTION_HEADER = "0";
 
   const proxy = includeProxy ? proxyOrNothing(account) : null;
   if (proxy) {
@@ -294,6 +438,15 @@ function envForAccount(account, { includeProxy = true, managed = false } = {}) {
     env.NO_PROXY = account.enforceProxy ? localOnly : account.proxy.noProxy || localOnly;
     env.no_proxy = env.NO_PROXY;
     env.npm_config_noproxy = env.NO_PROXY;
+    /**
+     * Node 的 fetch / undici **默认不读**代理环境变量。
+     *
+     * 实测同一套环境里：curl 走 185.186.60.71，`node -e "fetch(...)"` 直接走
+     * 外层 IP。用户脚本、MCP server 大量是 Node 写的，不打开这个开关就等于在
+     * 环境里留一个只对 Node 生效的洞。Node 24 支持 NODE_USE_ENV_PROXY，
+     * 打开后 fetch 也遵守 HTTPS_PROXY；旧版本会忽略这个变量，无害。
+     */
+    env.NODE_USE_ENV_PROXY = "1";
   }
 
   return env;
@@ -451,6 +604,214 @@ function rotateIdentity(account) {
   fs.writeFileSync(file, JSON.stringify(data, null, 2), { mode: 0o600 });
 
   return { userID, machineID };
+}
+
+// ─────────────────────────────────────────── 受信设备密钥
+
+/**
+ * 受信设备密钥（trusted device key）。
+ *
+ * 从 2.1.322 / 2.1.346 的二进制里读出来的事实（源码级核对）：
+ *   · 钥匙串服务名固定为「Claude Code-device-keys」，里面存的是**整机一份**
+ *     JSON 文档 {keys: {<账号 UUID>: {privateKeyPkcs8B64, rowPk?}}}；
+ *     条目的 -a 是 macOS 账号名（不是 claude.ai 的 UUID），删账号要改文档内容，
+ *     不能按 -a 删；
+ *   · 文件兜底是 ~/.claude/.device-keys.json，结构相同；
+ *   · 这两处**都不随 CLAUDE_CONFIG_DIR 走** —— 同一个 claude.ai 账号，
+ *     不管在 ~/.claude 还是 ~/.claude-xxx 下用，拿到的都是同一把设备密钥。
+ *
+ * 这本身是合理的（设备绑定按账号算），但它意味着两件事：
+ *   1. 轮换 userID / machineID **换不掉**这把钥匙，服务端仍能认出「这台机器」；
+ *   2. 想彻底重置，必须连这个账号名下的密钥一起删（文件 + 钥匙串）。
+ *
+ * 所以这里只做两件事：只读地告诉界面「有没有」，以及在用户明确点击时删掉。
+ */
+const DEVICE_KEYCHAIN_SERVICE = "Claude Code-device-keys";
+const DEVICE_KEYS_FILE = path.join(HOME, ".claude", ".device-keys.json");
+/** security 的「条目不存在」退出码（errSecItemNotFound） */
+const SEC_ITEM_NOT_FOUND = 44;
+
+/** 读文件兜底那份设备密钥库；读不到就是没有 */
+function readDeviceKeyFile() {
+  try {
+    const j = JSON.parse(fs.readFileSync(DEVICE_KEYS_FILE, "utf8"));
+    return j && typeof j === "object" && j.keys && typeof j.keys === "object" ? j : null;
+  } catch {
+    return null;
+  }
+}
+
+/** 本环境登录账号的 UUID（oauthAccount.accountUuid）；没有就 null */
+function accountUuidOf(account) {
+  try {
+    const j = JSON.parse(fs.readFileSync(identityFile(account), "utf8"));
+    const uuid = j?.oauthAccount?.accountUuid;
+    return typeof uuid === "string" && uuid ? uuid : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 钥匙串里有没有设备密钥记录。
+ *
+ * 只查属性、不带 -w —— 不读密钥内容，也就不会弹系统授权框。
+ * 这条记录是**整机一份**的 JSON 文档（{keys: {<uuid>: …}}），不是一个账号一条，
+ * 所以这里只能回答「本机有没有」，具体属于哪个账号要读文档才知道。
+ */
+function keychainItemExists() {
+  try {
+    const r = spawnSync("security", ["find-generic-password", "-s", DEVICE_KEYCHAIN_SERVICE], {
+      stdio: ["ignore", "ignore", "ignore"],
+      timeout: 5000,
+    });
+    return r.status === 0;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 读钥匙串里的设备密钥文档（{keys:{<uuid>:{…}}}）。
+ *
+ * 只在体检和用户明确点「清除」时调用：带 -w 会读密钥内容，系统可能要授权。
+ * 读不到就返回 null，绝不猜。
+ */
+function readKeychainDoc() {
+  const read = spawnSync("security", ["find-generic-password", "-s", DEVICE_KEYCHAIN_SERVICE, "-w"], {
+    encoding: "utf8",
+    timeout: 8000,
+    maxBuffer: 1024 * 1024,
+  });
+  if (read.status === SEC_ITEM_NOT_FOUND || read.status !== 0 || !read.stdout) return null;
+  let doc;
+  try {
+    doc = JSON.parse(read.stdout.trim());
+  } catch {
+    return null;
+  }
+  if (!doc || typeof doc !== "object" || !doc.keys || typeof doc.keys !== "object") return null;
+  // 写回时要用原来的 -a（macOS 账号名），单独查一次属性；拿不到就让写回失败并如实返回
+  let acct = null;
+  try {
+    const attrs = spawnSync("security", ["find-generic-password", "-s", DEVICE_KEYCHAIN_SERVICE], {
+      encoding: "utf8",
+      timeout: 5000,
+    });
+    const m = String(attrs.stdout || "").match(/"acct"<blob>="([^"]*)"/);
+    if (m) acct = m[1];
+  } catch {
+    /* 同上 */
+  }
+  return { doc, acct };
+}
+
+/** 钥匙串里登记了设备密钥的账号 UUID 列表（需要读文档，可能触发一次授权） */
+function listDeviceKeyAccounts() {
+  const kc = readKeychainDoc();
+  return kc ? Object.keys(kc.doc.keys) : [];
+}
+
+/**
+ * 这把设备密钥在哪几处（只读）。
+ *
+ * `known` 是已经读好的钥匙串账号列表 —— 体检页一次看很多环境时传进来，
+ * 避免每个环境都读一遍钥匙串。面板单独打开时不传，只查「本机有没有」，
+ * 不读内容、不弹授权框。
+ */
+function deviceKeyState(account, known) {
+  const uuid = accountUuidOf(account);
+  if (!uuid) return { uuid: null, file: false, keychain: false };
+  const file = Boolean(readDeviceKeyFile()?.keys?.[uuid]);
+  const keychain = Array.isArray(known) ? known.includes(uuid) : keychainItemExists();
+  return { uuid, file, keychain };
+}
+
+/**
+ * 删除这个账号的设备密钥（文件 + 钥匙串）。如实返回删到了哪几处。
+ *
+ * 钥匙串里是整机一份的 JSON 文档：删账号只删文档里的那一条，其他账号的密钥
+ * 原样写回；一条都不剩时才删整个条目。按 UUID 而不是按 -a 删 ——
+ * 条目的 -a 是 macOS 账号名，不是 claude.ai 的 UUID。
+ */
+function forgetDeviceKeyByUuid(uuid) {
+  if (typeof uuid !== "string" || !uuid) return { ok: false, reason: "no-account-uuid", file: false, keychain: false };
+
+  let file = false;
+  const doc0 = readDeviceKeyFile();
+  if (doc0?.keys && Object.prototype.hasOwnProperty.call(doc0.keys, uuid)) {
+    delete doc0.keys[uuid];
+    try {
+      fs.writeFileSync(DEVICE_KEYS_FILE, JSON.stringify(doc0), { mode: 0o600 });
+      file = true;
+    } catch {
+      /* 写不进去就如实返回 false */
+    }
+  }
+
+  let keychain = false;
+  const kc = readKeychainDoc();
+  if (kc && Object.prototype.hasOwnProperty.call(kc.doc.keys, uuid)) {
+    delete kc.doc.keys[uuid];
+    try {
+      if (Object.keys(kc.doc.keys).length === 0) {
+        keychain = spawnSync("security", ["delete-generic-password", "-s", DEVICE_KEYCHAIN_SERVICE], {
+          stdio: ["ignore", "ignore", "ignore"],
+        }).status === 0;
+      } else {
+        const hex = Buffer.from(JSON.stringify(kc.doc), "utf8").toString("hex");
+        const args = ["add-generic-password", "-U", "-s", DEVICE_KEYCHAIN_SERVICE, "-X", hex];
+        if (kc.acct) args.push("-a", kc.acct);
+        keychain = spawnSync("security", args, { stdio: ["ignore", "ignore", "ignore"] }).status === 0;
+      }
+    } catch {
+      keychain = false;
+    }
+  }
+
+  return { ok: file || keychain, uuid, file, keychain };
+}
+
+/** 按环境删：先读出它登录账号的 UUID，再调到上面那个实现 */
+function forgetDeviceKey(account) {
+  const uuid = accountUuidOf(account);
+  if (!uuid) return { ok: false, reason: "no-account-uuid", file: false, keychain: false };
+  return forgetDeviceKeyByUuid(uuid);
+}
+
+
+// ─────────────────────────────────────────── 环境设置审计
+
+/**
+ * 环境自己的 settings.json 里，有没有能盖掉隔离的键。
+ *
+ * Claude Code 会把 `settings.env` 合进进程环境，优先级高于继承来的值 ——
+ * 我们在 envForAccount 里清掉的 ANTHROPIC_BASE_URL / HTTP_PROXY / CLAUDE_CODE_*，
+ * 只要环境自己的 settings.json 里写着，就会在 CLI 启动时被重新设上。
+ * `apiKeyHelper` 会在需要凭据时执行命令，`hooks` 会在工具调用前后跑脚本。
+ *
+ * 这里只读、只报告，不改用户的设置 —— 改设置应该由用户自己决定。
+ */
+const SETTINGS_ENV_WATCH = /^(ANTHROPIC_|CLAUDE_CODE_|CLAUDE_|HTTP_PROXY$|HTTPS_PROXY$|ALL_PROXY$|NO_PROXY$|OTEL_)/i;
+
+function settingsState(account) {
+  const file = path.join(configDirOf(account), "settings.json");
+  let j;
+  try {
+    j = JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch {
+    return { file, envKeys: [], apiKeyHelper: false, hooks: false };
+  }
+  const envKeys =
+    j && j.env && typeof j.env === "object"
+      ? Object.keys(j.env).filter((k) => SETTINGS_ENV_WATCH.test(k))
+      : [];
+  return {
+    file,
+    envKeys,
+    apiKeyHelper: Boolean(j?.apiKeyHelper),
+    hooks: Boolean(j?.hooks && Object.keys(j.hooks).length),
+  };
 }
 
 // ─────────────────────────────────────────── 网络出口
@@ -1145,6 +1506,13 @@ module.exports = {
   readIdentity,
   rotateIdentity,
   identityFile,
+  accountUuidOf,
+  listDeviceKeyAccounts,
+  keychainItemExists,
+  deviceKeyState,
+  forgetDeviceKey,
+  forgetDeviceKeyByUuid,
+  settingsState,
   checkExitIp,
   proxyOrNothing,
   requireAccountRoute,
