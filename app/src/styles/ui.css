@@ -4369,7 +4369,7 @@
   align-items: flex-start;
   gap: 10px;
   padding: 10px 14px;
-  background: color-mix(in srgb, var(--danger) 12%, var(--paper));
+  background: color-mix(in srgb, var(--danger) 12%, var(--pp));
   border-top: var(--hair) solid color-mix(in srgb, var(--danger) 34%, transparent);
   border-bottom: var(--hair) solid color-mix(in srgb, var(--danger) 34%, transparent);
   color: var(--t1);
@@ -4413,7 +4413,7 @@
   align-items: flex-start;
   gap: 10px;
   padding: 10px 14px;
-  background: color-mix(in srgb, var(--amber) 10%, var(--paper));
+  background: color-mix(in srgb, var(--amber) 10%, var(--pp));
   border-top: var(--hair) solid color-mix(in srgb, var(--amber) 32%, transparent);
   border-bottom: var(--hair) solid color-mix(in srgb, var(--amber) 32%, transparent);
   color: var(--t1);
@@ -6085,7 +6085,7 @@
   padding: 24px;
   border: var(--hair) solid var(--ln2);
   border-radius: 14px;
-  background: var(--paper);
+  background: var(--pp);
   box-shadow: 0 1px 2px rgba(20, 20, 19, 0.04), 0 12px 32px -18px rgba(20, 20, 19, 0.22);
 }
 .upd-art {
@@ -6216,7 +6216,7 @@
   margin-top: 14px;
   border: var(--hair) solid var(--ln2);
   border-radius: 12px;
-  background: var(--paper);
+  background: var(--pp);
   overflow: hidden;
 }
 .upd-fact {
@@ -6241,6 +6241,37 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/*
+ * 暗色下的更新页。
+ *
+ * 卡片底色用 --pp（暗色主题覆盖过的纸张色）；此外三处对比度要单独调：
+ * 进度条轨道、状态胶囊文字、应用图标的陶土光晕 —— 它们原本是按亮底挑的色。
+ */
+[data-theme="dark"] .upd-hero {
+  box-shadow: var(--shadow);
+}
+[data-theme="dark"] .upd-bar {
+  background: rgba(250, 249, 245, 0.12);
+}
+[data-theme="dark"] .upd-pill.ok {
+  color: #8fc79b;
+  border-color: rgba(143, 199, 155, 0.35);
+  background: rgba(143, 199, 155, 0.12);
+}
+[data-theme="dark"] .upd-pill.new {
+  color: #e3a184;
+  border-color: rgba(227, 161, 132, 0.4);
+  background: rgba(204, 120, 92, 0.16);
+}
+[data-theme="dark"] .upd-pill.bad {
+  color: #e58d7a;
+  border-color: rgba(229, 141, 122, 0.35);
+  background: rgba(229, 141, 122, 0.12);
+}
+[data-theme="dark"] .upd-art::after {
+  background: radial-gradient(closest-side, rgba(204, 120, 92, 0.22), transparent 72%);
 }
 
 /* 出口闸弹窗：正文比普通确认框长，行高放宽，IP 用等宽好对照 */
